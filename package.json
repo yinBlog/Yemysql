@@ -28,7 +28,7 @@
     "productName": "MySQL Client",
     "electronDist": "node_modules/electron/dist",
     "electronVersion": "32.3.3",
-    "asarUnpack": ["**/node_modules/sql.js/dist/sql-wasm.wasm"],
+    "asarUnpack": ["**/node_modules/sql.js/dist/sql-wasm.wasm", "src/main/mcp-bridge.js"],
     "directories": { "output": "release" },
     "files": [
       "src/**/*",
