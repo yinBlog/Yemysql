@@ -205,9 +205,21 @@ ipcMain.handle('conn:save', (_e, cfg) => {
 });
 
 ipcMain.handle('conn:delete', async (_e, id) => {
-  saveConnections(loadConnections().filter((c) => c.id !== id));
-  if (pools.has(id)) { await closeWrap(pools.get(id)); pools.delete(id); }
-  return true;
+  try {
+    const list = loadConnections();
+    const target = list.find((c) => c.id === id);
+    if (!target) return { ok: false, error: '连接不存在' };
+    // 删除连接配置前在主进程确认
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', buttons: ['取消', '删除'], defaultId: 0, cancelId: 0,
+      title: '删除连接', message: `确定要删除连接「${target.name || target.host}」吗？`,
+      detail: '仅删除本地保存的连接配置（含已保存的密码），不会影响数据库本身。',
+    });
+    if (response !== 1) return { ok: false, canceled: true };
+    saveConnections(list.filter((c) => c.id !== id));
+    if (pools.has(id)) { await closeWrap(pools.get(id)); pools.delete(id); }
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
 });
 
 // ====================== 连接控制 ======================

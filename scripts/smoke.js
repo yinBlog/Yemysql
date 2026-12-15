@@ -23,6 +23,8 @@ app.whenReady().then(async () => {
   win.webContents.on('render-process-gone', (_e, d) => errors.push('[render-gone] ' + JSON.stringify(d)));
   win.webContents.on('preload-error', (_e, p, err) => errors.push('[preload-error] ' + err.message));
 
+  // 清掉上次运行残留的 localStorage（查询标签持久化等），保证结果可复现
+  await win.webContents.session.clearStorageData({ storages: ['localstorage'] });
   await win.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'index.html'));
   await new Promise((r) => setTimeout(r, 1500));
 
@@ -288,6 +290,69 @@ app.whenReady().then(async () => {
         document.querySelector('#query-result .cell-input').blur();
         await new Promise((r) => setTimeout(r, 0));
         return commits === 0;
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 连接表单校验：SQLite 只需文件；服务器类型需主机与用户名
+      connValidate: (() => { try {
+        return {
+          sqliteOk: validateConnForm({ type:'sqlite', database:'/tmp/a.db', host:'', user:'' }) === '',
+          sqliteNoFile: validateConnForm({ type:'sqlite', database:'' }) !== '',
+          mysqlNoHost: validateConnForm({ type:'mysql', host:'', user:'root' }) !== '',
+          sqliteAddr: connAddr({ type:'sqlite', database:'/data/x/app.db' }),
+        };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 载入 SQL 到编辑器：当前标签有内容时新开标签，不覆盖；空标签则直接填入
+      openInEditor: (() => { try {
+        const el = document.querySelector('#sql-editor');
+        el.value = 'SELECT 1'; saveActiveQTab();
+        const before = state.queryTabs.length;
+        openInEditor('SELECT 2');
+        const afterNew = state.queryTabs.length, kept = state.queryTabs.some(t => t.sql === 'SELECT 1'), now = el.value;
+        el.value = ''; saveActiveQTab();
+        openInEditor('SELECT 3');
+        return { newTab: afterNew === before + 1, kept, now, reuseEmpty: state.queryTabs.length === afterNew && el.value === 'SELECT 3' };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 查询标签：从 localStorage 恢复 + 重命名
+      qtabRestore: (() => { try {
+        localStorage.setItem('queryTabs', JSON.stringify({ active:'qt7', tabs:[{id:'qt3',name:'A',sql:'SELECT 1',db:''},{id:'qt7',name:'B',sql:'SELECT 2',db:''}] }));
+        restoreQTabs();
+        const r = { count: state.queryTabs.length, active: state.activeQTab, editor: document.querySelector('#sql-editor').value };
+        renameQTab('qt7');
+        const input = document.querySelector('#qtabs .qt-rename');
+        input.value = '订单统计'; input.dispatchEvent(new KeyboardEvent('keydown', { key:'Enter' }));
+        r.renamed = state.queryTabs.find(t => t.id === 'qt7').name;
+        newQTab(); r.nextId = state.activeQTab; // 编号应接着已恢复的最大编号
+        closeQTab(r.nextId);
+        return r;
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 侧栏过滤：只显示命中的表
+      treeFilter: (() => { try {
+        state.connections = [{ id:'f1', name:'本地', host:'h', user:'u', port:3306 }, { id:'f2', name:'其它', host:'h', user:'u', port:3306 }];
+        state.tree.set('f1', { expanded:true, connected:true, dbsLoaded:true, version:'', dbs: new Map([['shop', { expanded:true, tables:[{name:'orders'},{name:'users'},{name:'order_items'}] }]]) });
+        document.querySelector('#tree-filter').value = 'order';
+        renderTree();
+        const tables = [...document.querySelectorAll('#tree .lvl-table .label')].map(x => x.textContent);
+        const conns = document.querySelectorAll('#tree .lvl-conn').length;
+        document.querySelector('#tree-filter').value = ''; renderTree();
+        return { tables, conns, allBack: document.querySelectorAll('#tree .lvl-table').length };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // Esc 只关闭最上层弹窗
+      escTopOnly: (() => { try {
+        document.querySelector('#modal').classList.remove('hidden');
+        document.querySelector('#row-modal').classList.remove('hidden');
+        handleEscape();
+        const connStill = !document.querySelector('#modal').classList.contains('hidden');
+        const rowClosed = document.querySelector('#row-modal').classList.contains('hidden');
+        handleEscape();
+        return { connStill, rowClosed, allClosed: !topModal() };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // Enter 提交映射的按钮都存在
+      enterSubmit: Object.values(MODAL_SUBMIT).every(id => !!document.getElementById(id)),
+      // 数据分页器：首页/末页 + 每页行数下拉
+      dataPager: (() => { try {
+        state.data = { ...state.data, offset: 50, limit: 50, total: 120 };
+        renderPager();
+        const host = document.querySelector('#data-pager');
+        return { info: host.querySelector('.pg-info').textContent, hasLast: !!host.querySelector('[data-dp="last"]'), size: host.querySelector('#data-page-size').value };
       } catch(e){ return 'ERR:'+e.message; } })(),
     }; })()`);
   } catch (e) {

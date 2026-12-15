@@ -19,7 +19,17 @@ let qtabSeq = 0;
 function toast(msg, kind = '') {
   const el = $('#toast');
   el.textContent = msg; el.className = 'toast ' + kind;
-  clearTimeout(el._t); el._t = setTimeout(() => el.classList.add('hidden'), 2600);
+  el.onclick = () => el.classList.add('hidden');
+  // 错误提示停留更久，方便看清；点击可立即关闭
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.add('hidden'), kind === 'err' ? 6000 : 2600);
+}
+// 连接的数据库类型显示名
+const DB_TYPE_LABEL = { mysql: 'MySQL', mariadb: 'MariaDB', postgres: 'PostgreSQL', sqlite: 'SQLite' };
+// 连接的简短地址描述（SQLite 显示文件名，其余显示 user@host:port）
+function connAddr(c) {
+  if (!c) return '';
+  if (c.type === 'sqlite') return String(c.database || '').split(/[\\/]/).pop() || 'SQLite';
+  return `${c.user}@${c.host}:${c.port}`;
 }
 function setStatus(msg) { $('#sb-msg').textContent = msg || ''; }
 function escapeHtml(s) {
@@ -347,8 +357,23 @@ function treeState(connId) {
 const collapsedGroups = new Set(JSON.parse(localStorage.getItem('collapsedGroups') || '[]'));
 function persistCollapsed() { localStorage.setItem('collapsedGroups', JSON.stringify([...collapsedGroups])); }
 
+// 侧栏过滤关键字（匹配连接名 / 库名 / 已加载的表名）
+function treeFilter() { const el = $('#tree-filter'); return el ? el.value.trim().toLowerCase() : ''; }
+function connMatchesFilter(c, f) {
+  if (!f) return true;
+  if (String(c.name || c.host || '').toLowerCase().includes(f)) return true;
+  const ts = state.tree.get(c.id);
+  if (!ts) return false;
+  for (const [dbName, dbSt] of ts.dbs) {
+    if (dbName.toLowerCase().includes(f)) return true;
+    if (dbSt.tables && dbSt.tables.some((t) => t.name.toLowerCase().includes(f))) return true;
+  }
+  return false;
+}
 function renderConnNode(root, c) {
   const ts = treeState(c.id);
+  const f = treeFilter();
+  const connHit = !f || String(c.name || c.host || '').toLowerCase().includes(f);
   const conn = document.createElement('div');
   conn.className = 'node lvl-conn' + (state.activeConn === c.id ? ' active' : '') + (ts.connected ? ' connected' : '');
   conn.innerHTML = `<span class="twisty">${ts.expanded ? '▾' : '▸'}</span><span class="dot"></span>` +
@@ -362,6 +387,10 @@ function renderConnNode(root, c) {
   const dbWrap = document.createElement('div'); dbWrap.className = 'node-children';
   if (!ts.dbsLoaded) dbWrap.innerHTML = '<div class="node-loading">加载中…</div>';
   for (const [dbName, dbSt] of ts.dbs) {
+    // 过滤：连接名未命中时，只保留名称命中或含命中表的库
+    const dbHit = connHit || dbName.toLowerCase().includes(f);
+    const tblHits = (dbSt.tables || []).filter((t) => !f || dbHit || t.name.toLowerCase().includes(f));
+    if (f && !dbHit && !tblHits.length) continue;
     const dbNode = document.createElement('div'); dbNode.className = 'node lvl-db';
     dbNode.innerHTML = `<span class="twisty">${dbSt.expanded ? '▾' : '▸'}</span><span class="ico">🗄</span><span class="label">${escapeHtml(dbName)}</span>`;
     dbNode.onclick = () => toggleDatabase(c.id, dbName);
@@ -371,10 +400,11 @@ function renderConnNode(root, c) {
       const tWrap = document.createElement('div'); tWrap.className = 'node-children';
       if (!dbSt.tables) tWrap.innerHTML = '<div class="node-loading">加载中…</div>';
       else if (dbSt.tables.length === 0) tWrap.innerHTML = '<div class="node-loading">（无表）</div>';
-      else for (const t of dbSt.tables) {
+      else for (const t of (f ? tblHits : dbSt.tables)) {
         const tn = document.createElement('div');
         const isActive = state.active.conn === c.id && state.active.db === dbName && state.active.table === t.name;
         tn.className = 'node lvl-table' + (isActive ? ' active' : '');
+        tn.title = '单击浏览数据 · 右键更多操作';
         tn.innerHTML = `<span class="twisty"></span><span class="ico">▦</span><span class="label">${escapeHtml(t.name)}</span>` + (t.rows != null ? `<span class="badge">${t.rows}</span>` : '');
         tn.onclick = () => openTable(c.id, dbName, t.name);
         tn.oncontextmenu = (e) => { e.preventDefault(); tableMenu(e, c.id, dbName, t.name); };
@@ -387,7 +417,7 @@ function renderConnNode(root, c) {
 }
 
 function renderGroupHeader(root, key, label, count) {
-  const collapsed = collapsedGroups.has(key);
+  const collapsed = collapsedGroups.has(key) && !treeFilter();
   const h = document.createElement('div');
   h.className = 'group-header';
   h.innerHTML = `<span class="twisty">${collapsed ? '▸' : '▾'}</span><span class="g-name">${escapeHtml(label)}</span><span class="badge">${count}</span>`;
@@ -401,9 +431,12 @@ function renderTree() {
   if (!state.connections.length) { root.innerHTML = '<div class="tree-empty">暂无连接，点击右上角 ＋ 新建</div>'; return; }
   root.innerHTML = '';
 
-  const favs = state.connections.filter((c) => c.favorite);
+  const f = treeFilter();
+  const conns = state.connections.filter((c) => connMatchesFilter(c, f));
+  if (!conns.length) { root.innerHTML = '<div class="tree-empty">无匹配项（仅搜索已展开的库和表）</div>'; return; }
+  const favs = conns.filter((c) => c.favorite);
   const groups = new Map();
-  for (const c of state.connections) {
+  for (const c of conns) {
     if (c.favorite) continue;
     const g = c.group || '默认';
     if (!groups.has(g)) groups.set(g, []);
@@ -464,11 +497,9 @@ function activateConnection(c) {
   $('#empty-state').classList.add('hidden');
   $('#workspace').classList.remove('hidden');
   const ts = treeState(c.id);
-  const isSqlite = (ts.dbType || c.type) === 'sqlite';
-  const where = isSqlite ? (c.database || '') : `${c.user}@${c.host}:${c.port}`; // SQLite 没有主机/用户，显示文件路径
-  $('#ws-info').textContent = where;
-  const typeLabel = { mysql: 'MySQL', mariadb: 'MariaDB', postgres: 'PostgreSQL', sqlite: 'SQLite' }[ts.dbType || c.type || 'mysql'] || 'DB';
-  $('#sb-conn').textContent = `${c.name || c.host}  ·  ${where}`;
+  $('#ws-info').textContent = connAddr(c);
+  const typeLabel = DB_TYPE_LABEL[ts.dbType || c.type || 'mysql'] || 'DB';
+  $('#sb-conn').textContent = `${c.name || c.host}  ·  ${connAddr(c)}`;
   $('#sb-version').textContent = (ts.version ? `${typeLabel} · ${String(ts.version).slice(0, 40)}` : typeLabel);
   fillDbSelects(c.id);
 }
@@ -478,10 +509,15 @@ async function fillDbSelects(connId) {
   const opts = ['<option value="">（选择数据库）</option>'].concat(res.data.map((d) => `<option value="${escAttr(d)}">${escapeHtml(d)}</option>`)).join('');
   ['#db-select', '#struct-db-select', '#data-db-select'].forEach((s) => { $(s).innerHTML = opts; });
   const c = state.connections.find((x) => x.id === connId);
-  if (c && c.database && res.data.includes(c.database)) {
-    $('#db-select').value = c.database; $('#struct-db-select').value = c.database; $('#data-db-select').value = c.database;
+  // 默认库：优先连接配置里的默认库；只有一个库时（如 SQLite / PostgreSQL 单 schema）直接选中
+  const def = (c && c.database && res.data.includes(c.database)) ? c.database : (res.data.length === 1 ? res.data[0] : '');
+  if (def) {
+    $('#db-select').value = def; $('#struct-db-select').value = def; $('#data-db-select').value = def;
     onStructDbChange(); onDataDbChange();
   }
+  // 查询标签记住的库优先（如重启后恢复的标签）
+  const t = activeTab();
+  if (t && t.db && res.data.includes(t.db)) $('#db-select').value = t.db;
   loadSchemaPanel();
 }
 async function openTable(connId, db, table) {
@@ -493,7 +529,7 @@ async function openTable(connId, db, table) {
   $('#data-db-select').value = db; await onDataDbChange();
   $('#data-table-select').value = table;
   $('#data-where').value = '';
-  state.data = { db, table, offset: 0, limit: 200, total: 0, sortCol: null, sortDir: 'asc', where: '', pk: [], colMeta: [] };
+  state.data = { db, table, offset: 0, limit: dataPageSize(), total: 0, sortCol: null, sortDir: 'asc', where: '', pk: [], colMeta: [] };
   await loadData(false);
   // 同步「表结构」标签到这张表，切过去即是它
   $('#struct-db-select').value = db;
@@ -519,7 +555,11 @@ function connMenu(e, c) {
   const ts = treeState(c.id);
   showMenu(e, [
     { label: ts.connected ? '断开连接' : '连接', action: async () => {
-        if (ts.connected) { await window.api.disconnect(c.id); ts.connected = false; ts.expanded = false; ts.dbsLoaded = false; ts.dbs = new Map(); renderTree(); }
+        if (ts.connected) {
+          await window.api.disconnect(c.id); ts.connected = false; ts.expanded = false; ts.dbsLoaded = false; ts.dbs = new Map();
+          if (state.activeConn === c.id) resetWorkspace();
+          renderTree(); toast('已断开：' + (c.name || c.host));
+        }
         else { await ensureConnected(c); activateConnection(c); renderTree(); }
       } },
     { label: '刷新', action: async () => { ts.dbsLoaded = false; ts.dbs = new Map(); if (ts.connected && ts.expanded) { const r = await window.api.databases(c.id); if (r.ok) { ts.dbs = new Map(r.data.map((d) => [d, { expanded: false, tables: null }])); ts.dbsLoaded = true; } } renderTree(); } },
@@ -558,7 +598,11 @@ function tableMenu(e, connId, db, table) {
     { label: '查看结构', action: () => { switchTab('structure'); $('#struct-db-select').value = db; onStructDbChange().then(() => { $('#struct-table-select').value = table; setStructMode('columns'); }); } },
     { label: '复制建表语句', action: async () => { const r = await window.api.ddl(connId, db, table); if (r.ok) { await window.api.copy(r.ddl); toast('已复制建表语句', 'ok'); } else toast(r.error, 'err'); } },
     { label: '复制表名', action: async () => { await window.api.copy(table); toast('已复制表名', 'ok'); } },
-    { label: 'SELECT 到查询', action: () => { switchTab('query'); $('#db-select').value = db; $('#sql-editor').value = `SELECT * FROM ${table} LIMIT 100;`; saveActiveQTab(); } },
+    { label: 'SELECT 到查询', action: async () => {
+        const c = state.connections.find((x) => x.id === connId);
+        if (state.activeConn !== connId) { if (!(await ensureConnected(c))) return; activateConnection(c); }
+        openInEditor(`SELECT * FROM ${qbQuote(connId, table)} LIMIT 100;`, { db, run: true });
+      } },
     { label: '生成 SELECT 模板（列全字段）', action: () => genTemplate(connId, db, table, 'select') },
     { label: '生成 INSERT 模板', action: () => genTemplate(connId, db, table, 'insert') },
     { label: '生成 UPDATE 模板', action: () => genTemplate(connId, db, table, 'update') },
@@ -580,37 +624,103 @@ async function dangerOp(connId, db, table, op) {
 // ====================== 连接 CRUD ======================
 async function refreshConnections() { state.connections = await window.api.listConnections(); renderTree(); }
 async function deleteConn(c) {
-  await window.api.deleteConnection(c.id);
+  const res = await window.api.deleteConnection(c.id);
+  if (res && res.canceled) return;
+  if (res && res.ok === false) { toast('删除失败：' + res.error, 'err'); return; }
   state.tree.delete(c.id);
-  if (state.activeConn === c.id) { state.activeConn = null; $('#workspace').classList.add('hidden'); $('#empty-state').classList.remove('hidden'); }
+  if (state.activeConn === c.id) resetWorkspace();
   toast('已删除连接：' + (c.name || c.host));
   await refreshConnections();
+}
+// 当前连接被断开 / 删除后回到欢迎页，避免继续对失效连接操作
+function resetWorkspace() {
+  state.activeConn = null;
+  state.active = { conn: null, db: null, table: null };
+  $('#workspace').classList.add('hidden'); $('#empty-state').classList.remove('hidden');
+  $('#sb-conn').textContent = '未连接'; $('#sb-version').textContent = ''; $('#ws-info').textContent = '';
+  invalidateAcCache();
 }
 
 // ====================== 查询标签页 ======================
 function activeTab() { return state.queryTabs.find((t) => t.id === state.activeQTab); }
-function newQTab(sql = '') {
+function newQTab(sql = '', db = '') {
   const id = 'qt' + (++qtabSeq);
-  state.queryTabs.push({ id, name: '查询 ' + qtabSeq, sql, db: '', result: null, statusText: '', statusCls: 'status' });
-  state.activeQTab = id; renderQTabs(); loadQTab(activeTab());
+  state.queryTabs.push({ id, name: '查询 ' + qtabSeq, sql, db, result: null, statusText: '', statusCls: 'status' });
+  state.activeQTab = id; renderQTabs(); loadQTab(activeTab()); persistQTabs();
 }
-function saveActiveQTab() { const t = activeTab(); if (!t) return; t.sql = $('#sql-editor').value; t.db = $('#db-select').value; }
+function saveActiveQTab() { const t = activeTab(); if (!t) return; t.sql = $('#sql-editor').value; t.db = $('#db-select').value; persistQTabs(); }
+
+// 查询标签页持久化：只存名称 / SQL / 数据库，重启后恢复（结果集不存）
+let persistQTabsTimer = null;
+function persistQTabs() {
+  clearTimeout(persistQTabsTimer);
+  persistQTabsTimer = setTimeout(() => {
+    const data = { active: state.activeQTab, tabs: state.queryTabs.map((t) => ({ id: t.id, name: t.name, sql: t.sql || '', db: t.db || '' })) };
+    try { localStorage.setItem('queryTabs', JSON.stringify(data)); } catch (_) { /* 超出配额时忽略 */ }
+  }, 300);
+}
+function restoreQTabs() {
+  let data = null;
+  try { data = JSON.parse(localStorage.getItem('queryTabs') || 'null'); } catch (_) { data = null; }
+  if (!data || !Array.isArray(data.tabs) || !data.tabs.length) { newQTab(); return; }
+  state.queryTabs = data.tabs.map((t) => ({ id: t.id, name: t.name || '查询', sql: t.sql || '', db: t.db || '', result: null, statusText: '', statusCls: 'status' }));
+  qtabSeq = state.queryTabs.reduce((m, t) => Math.max(m, Number(String(t.id).replace(/\D/g, '')) || 0), 0);
+  state.activeQTab = state.queryTabs.some((t) => t.id === data.active) ? data.active : state.queryTabs[0].id;
+  renderQTabs(); loadQTab(activeTab());
+}
+// 把 SQL 放进编辑器：当前标签已有其他内容时新开一个标签，避免覆盖用户正在写的 SQL
+function openInEditor(sql, opts = {}) {
+  switchTab('query');
+  saveActiveQTab();
+  const cur = activeTab(), curSql = cur ? (cur.sql || '').trim() : '';
+  if (curSql && curSql !== sql.trim()) newQTab(sql, opts.db || '');
+  else { $('#sql-editor').value = sql; }
+  if (opts.db !== undefined && opts.db !== null) {
+    const sel = $('#db-select');
+    if ([...sel.options].some((o) => o.value === opts.db)) { sel.value = opts.db; loadSchemaPanel(); }
+  }
+  saveActiveQTab();
+  $('#sql-editor').focus();
+  if (opts.run) runQuery();
+}
+function renameQTab(id) {
+  const t = state.queryTabs.find((x) => x.id === id); if (!t) return;
+  const el = $('#qtabs').querySelector(`.qtab[data-id="${id}"] .qt-name`); if (!el) return;
+  const input = document.createElement('input');
+  input.className = 'qt-rename'; input.value = t.name; input.maxLength = 40;
+  el.replaceWith(input); input.focus(); input.select();
+  let done = false;
+  const finish = (save) => {
+    if (done) return; done = true;
+    if (save && input.value.trim()) { t.name = input.value.trim(); persistQTabs(); }
+    renderQTabs();
+  };
+  input.onkeydown = (e) => { e.stopPropagation(); if (e.key === 'Enter') finish(true); else if (e.key === 'Escape') finish(false); };
+  input.onblur = () => finish(true);
+  input.onclick = (e) => e.stopPropagation();
+}
 function renderQTabs() {
   const host = $('#qtabs');
   host.innerHTML = state.queryTabs.map((t) => `
-    <div class="qtab ${t.id === state.activeQTab ? 'active' : ''}" data-id="${t.id}">
+    <div class="qtab ${t.id === state.activeQTab ? 'active' : ''}" data-id="${t.id}" title="双击重命名 · 中键关闭">
       <span class="qt-name">${escapeHtml(t.name)}</span>
-      ${state.queryTabs.length > 1 ? `<button class="qt-close" data-id="${t.id}">×</button>` : ''}
-    </div>`).join('') + '<button class="qtab-add" id="qtab-add" title="新建查询">＋</button>';
-  host.querySelectorAll('.qtab').forEach((el) => el.onclick = (e) => { if (e.target.classList.contains('qt-close')) return; switchQTab(el.dataset.id); });
+      ${state.queryTabs.length > 1 ? `<button class="qt-close" data-id="${t.id}" title="关闭 (Ctrl+W)">×</button>` : ''}
+    </div>`).join('') + '<button class="qtab-add" id="qtab-add" title="新建查询 (Ctrl+T)">＋</button>';
+  host.querySelectorAll('.qtab').forEach((el) => {
+    el.onclick = (e) => { if (e.target.classList.contains('qt-close')) return; switchQTab(el.dataset.id); };
+    el.ondblclick = (e) => { if (e.target.classList.contains('qt-close')) return; renameQTab(el.dataset.id); };
+    el.onauxclick = (e) => { if (e.button === 1 && state.queryTabs.length > 1) { e.preventDefault(); closeQTab(el.dataset.id); } };
+  });
   host.querySelectorAll('.qt-close').forEach((b) => b.onclick = (e) => { e.stopPropagation(); closeQTab(b.dataset.id); });
   $('#qtab-add').onclick = () => { saveActiveQTab(); newQTab(); };
 }
-function switchQTab(id) { if (id === state.activeQTab) return; saveActiveQTab(); state.activeQTab = id; renderQTabs(); loadQTab(activeTab()); }
+function switchQTab(id) { if (id === state.activeQTab) return; saveActiveQTab(); state.activeQTab = id; renderQTabs(); loadQTab(activeTab()); persistQTabs(); }
 function loadQTab(t) {
   if (!t) return;
   $('#sql-editor').value = t.sql || '';
-  const sel = $('#db-select'); if ([...sel.options].some((o) => o.value === (t.db || ''))) sel.value = t.db || '';
+  const sel = $('#db-select'), prevDb = sel.value;
+  if ([...sel.options].some((o) => o.value === (t.db || ''))) sel.value = t.db || '';
+  if (sel.value !== prevDb) loadSchemaPanel();
   const st = $('#query-status'); st.textContent = t.statusText || ''; st.className = t.statusCls || 'status';
   applyQResult(t.result);
 }
@@ -628,9 +738,11 @@ function applyQResult(r) {
 function closeQTab(id) {
   const idx = state.queryTabs.findIndex((t) => t.id === id);
   if (idx < 0) return;
+  if (state.queryTabs.length <= 1) return; // 至少保留一个标签
   state.queryTabs.splice(idx, 1);
   if (state.activeQTab === id) { const next = state.queryTabs[Math.max(0, idx - 1)]; state.activeQTab = next.id; renderQTabs(); loadQTab(next); }
   else renderQTabs();
+  persistQTabs();
 }
 
 // ====================== 查询执行 ======================
@@ -1175,11 +1287,9 @@ function qbUpdate() { $('#qb-sql').value = qbBuildSql(); }
 function qbApply(run) {
   const sql = $('#qb-sql').value.trim();
   if (!sql) { toast('请先选择表', 'err'); return; }
-  $('#db-select').value = $('#qb-db').value || '';
-  $('#sql-editor').value = sql; saveActiveQTab();
   $('#qb-modal').classList.add('hidden');
-  switchTab('query');
-  if (run) runQuery(); else toast('已载入到查询编辑器', 'ok');
+  openInEditor(sql, { db: $('#qb-db').value || '', run });
+  if (!run) toast('已载入到查询编辑器', 'ok');
 }
 
 // ====================== 表结构 ======================
@@ -1482,11 +1592,21 @@ async function onDataDbChange() {
   if (!res.ok) { toast(res.error, 'err'); return; }
   sel.innerHTML = ['<option value="">（选择表）</option>'].concat(res.data.map((t) => `<option value="${escAttr(t.name)}">${escapeHtml(t.name)}</option>`)).join('');
 }
+// 数据页每页行数（可在分页器中切换，记忆在 localStorage）
+const DATA_PAGE_SIZES = [50, 100, 200, 500, 1000];
+function dataPageSize() {
+  const n = Number(localStorage.getItem('dataPageSize'));
+  return DATA_PAGE_SIZES.includes(n) ? n : 200;
+}
 async function loadData(resetTable = true) {
   const db = $('#data-db-select').value, table = $('#data-table-select').value;
   if (!db || !table) { toast('请选择数据库和表', 'err'); return; }
-  if (resetTable) state.data = { db, table, offset: 0, limit: 200, total: 0, sortCol: null, sortDir: 'asc', where: $('#data-where').value.trim(), pk: [], colMeta: [] };
+  if (resetTable) state.data = { db, table, offset: 0, limit: dataPageSize(), total: 0, sortCol: null, sortDir: 'asc', where: $('#data-where').value.trim(), pk: [], colMeta: [] };
   else { state.data.db = db; state.data.table = table; state.data.where = $('#data-where').value.trim(); }
+  const btn = $('#btn-load-data'); btn.disabled = true;
+  try { await loadDataInner(db, table); } finally { btn.disabled = false; }
+}
+async function loadDataInner(db, table) {
   const d = state.data;
 
   // 取列信息以判断主键 / 支持编辑与新增
@@ -1505,14 +1625,30 @@ async function loadData(resetTable = true) {
   dataView.setData(res.columns, res.rows, { sortCol: d.sortCol, sortDir: d.sortDir });
   setStatus(`${table}: ${res.total} 行 · ${res.elapsed}ms`);
   renderPager();
+  renderTree(); // 侧栏高亮跟随当前表
 }
 function renderPager() {
   const { offset, limit, total } = state.data;
   const from = total === 0 ? 0 : offset + 1, to = Math.min(offset + limit, total);
-  $('#data-pager').innerHTML = `<button class="btn sm" id="pg-prev" ${offset <= 0 ? 'disabled' : ''}>‹</button><span>${from}-${to} / ${total}</span><button class="btn sm" id="pg-next" ${to >= total ? 'disabled' : ''}>›</button>`;
-  const p = $('#pg-prev'), n = $('#pg-next');
-  if (p) p.onclick = () => { state.data.offset = Math.max(0, offset - limit); loadData(false); };
-  if (n) n.onclick = () => { state.data.offset = offset + limit; loadData(false); };
+  const last = Math.max(0, Math.floor((total - 1) / limit) * limit);
+  const sizeOpts = DATA_PAGE_SIZES.map((n) => `<option value="${n}" ${n === limit ? 'selected' : ''}>${n} 行/页</option>`).join('');
+  $('#data-pager').innerHTML = `
+    <button class="btn sm" data-dp="first" ${offset <= 0 ? 'disabled' : ''} title="首页">«</button>
+    <button class="btn sm" data-dp="prev" ${offset <= 0 ? 'disabled' : ''} title="上一页">‹</button>
+    <span class="pg-info">${from}-${to} / ${total}</span>
+    <button class="btn sm" data-dp="next" ${to >= total ? 'disabled' : ''} title="下一页">›</button>
+    <button class="btn sm" data-dp="last" ${to >= total ? 'disabled' : ''} title="末页">»</button>
+    <select class="db-select pg-size" id="data-page-size" title="每页行数">${sizeOpts}</select>`;
+  $('#data-pager').querySelectorAll('[data-dp]').forEach((b) => b.onclick = () => {
+    if (b.disabled) return;
+    const to = { first: 0, prev: offset - limit, next: offset + limit, last }[b.dataset.dp];
+    state.data.offset = Math.max(0, Math.min(to, last)); loadData(false);
+  });
+  $('#data-page-size').onchange = (e) => {
+    const n = Number(e.target.value);
+    localStorage.setItem('dataPageSize', String(n));
+    state.data.limit = n; state.data.offset = 0; loadData(false);
+  };
 }
 
 // 删除选中行
@@ -1568,8 +1704,10 @@ function renderHistory() {
   const f = ($('#history-filter').value || '').toLowerCase();
   const list = historyCache.filter((h) => !f || h.sql.toLowerCase().includes(f)), host = $('#history-list');
   if (!list.length) { host.innerHTML = '<div class="result-msg">暂无历史记录。</div>'; return; }
-  host.innerHTML = list.map((h) => `<div class="history-item" data-sql="${escAttr(h.sql)}"><div class="hi-sql">${escapeHtml(h.sql.length > 400 ? h.sql.slice(0, 400) + '…' : h.sql)}</div><div class="hi-meta"><span>${fmtTime(h.at)}</span><span>点击载入查询</span></div></div>`).join('');
-  host.querySelectorAll('.history-item').forEach((it) => it.onclick = () => { $('#sql-editor').value = it.dataset.sql; saveActiveQTab(); switchTab('query'); toast('已载入到查询编辑器'); });
+  host.innerHTML = list.map((h) => `<div class="history-item" data-sql="${escAttr(h.sql)}"><div class="hi-sql">${escapeHtml(h.sql.length > 400 ? h.sql.slice(0, 400) + '…' : h.sql)}</div><div class="hi-meta"><span>${fmtTime(h.at)}</span><span>点击载入到编辑器</span></div></div>`).join('');
+  host.querySelectorAll('.history-item').forEach((it) => {
+    it.onclick = () => { openInEditor(it.dataset.sql); toast('已载入到查询编辑器'); };
+  });
 }
 
 // ====================== 弹窗 ======================
@@ -1618,16 +1756,26 @@ function collectForm() {
 }
 async function testConn() {
   const cfg = collectForm(), msg = $('#modal-msg');
+  const err = validateConnForm(cfg);
+  if (err) { msg.textContent = err; msg.className = 'modal-msg err'; return; }
   msg.textContent = '测试中…'; msg.className = 'modal-msg';
+  const btn = $('#btn-test'); btn.disabled = true;
   const res = await window.api.test(cfg);
-  if (res.ok) { msg.textContent = '✓ 连接成功 · ' + ({ mysql: 'MySQL ', mariadb: 'MariaDB ' }[cfg.type] || '') + (res.version || ''); msg.className = 'modal-msg ok'; }
+  btn.disabled = false;
+  if (res.ok) { msg.textContent = '✓ 连接成功 · ' + (DB_TYPE_LABEL[cfg.type] || '') + ' ' + (res.version || ''); msg.className = 'modal-msg ok'; }
   else { msg.textContent = '✗ ' + res.error; msg.className = 'modal-msg err'; }
+}
+// 按数据库类型校验连接表单，返回错误文本或空串
+function validateConnForm(cfg) {
+  if (cfg.type === 'sqlite') return cfg.database ? '' : '请选择或输入 SQLite 数据库文件';
+  if (!cfg.host) return '主机必填';
+  if (!cfg.user) return '用户名必填';
+  return '';
 }
 async function saveConn() {
   const cfg = collectForm();
-  if (cfg.type === 'sqlite') { // SQLite 只需要数据库文件，没有主机/用户名
-    if (!cfg.database) { $('#modal-msg').textContent = '请选择 SQLite 数据库文件'; $('#modal-msg').className = 'modal-msg err'; return; }
-  } else if (!cfg.host || !cfg.user) { $('#modal-msg').textContent = '主机和用户名必填'; $('#modal-msg').className = 'modal-msg err'; return; }
+  const err = validateConnForm(cfg);
+  if (err) { $('#modal-msg').textContent = err; $('#modal-msg').className = 'modal-msg err'; return; }
   const saved = await window.api.saveConnection(cfg);
   if (cfg.id) { const ts = treeState(cfg.id); ts.connected = false; ts.dbsLoaded = false; ts.dbs = new Map(); }
   closeModal(); await refreshConnections(); toast('已保存连接：' + saved.name, 'ok');
@@ -2016,7 +2164,6 @@ function bindEvents() {
   $('#import-format').onchange = () => { if (state.import && state.import.file) importPreview(); };
   $('#btn-import-cancel').onclick = () => $('#import-modal').classList.add('hidden');
   $('#btn-import-run').onclick = runImport;
-  $('#import-modal').addEventListener('click', (e) => { if (e.target.id === 'import-modal') $('#import-modal').classList.add('hidden'); });
   window.api.onImportProgress((d) => {
     if ($('#import-modal').classList.contains('hidden')) return;
     const pct = d.total ? Math.round((d.done / d.total) * 100) : 0;
@@ -2054,7 +2201,6 @@ function bindEvents() {
   $('#qb-load').onclick = () => qbApply(false);
   $('#qb-run').onclick = () => qbApply(true);
   $('#qb-close').onclick = () => $('#qb-modal').classList.add('hidden');
-  $('#qb-modal').addEventListener('click', (e) => { if (e.target.id === 'qb-modal') $('#qb-modal').classList.add('hidden'); });
   $('#db-select').onchange = () => { saveActiveQTab(); loadSchemaPanel(); };
 
   // 常驻结构树
@@ -2101,28 +2247,24 @@ function bindEvents() {
 
   $('#btn-dump-cancel').onclick = () => $('#dump-modal').classList.add('hidden');
   $('#btn-dump-ok').onclick = submitDump;
-  $('#dump-modal').addEventListener('click', (e) => { if (e.target.id === 'dump-modal') $('#dump-modal').classList.add('hidden'); });
 
   $('#btn-col-cancel').onclick = () => $('#col-modal').classList.add('hidden');
   $('#btn-col-save').onclick = submitColumn;
-  $('#col-modal').addEventListener('click', (e) => { if (e.target.id === 'col-modal') $('#col-modal').classList.add('hidden'); });
 
   $('#btn-idx-cancel').onclick = () => $('#idx-modal').classList.add('hidden');
   $('#btn-idx-save').onclick = submitIndex;
   $('#f-idx-type').onchange = updateIdxNameState;
-  $('#idx-modal').addEventListener('click', (e) => { if (e.target.id === 'idx-modal') $('#idx-modal').classList.add('hidden'); });
 
   $('#btn-fk-cancel').onclick = () => $('#fk-modal').classList.add('hidden');
   $('#btn-fk-save').onclick = submitForeignKey;
   $('#f-fk-rtable').onchange = onFkRefTableChange;
-  $('#fk-modal').addEventListener('click', (e) => { if (e.target.id === 'fk-modal') $('#fk-modal').classList.add('hidden'); });
 
   $('#btn-compare').onclick = openCompareModal;
   $('#cmp-src-conn').onchange = () => fillCmpDbs('src');
   $('#cmp-tgt-conn').onchange = () => fillCmpDbs('tgt');
   $('#btn-cmp-run').onclick = runCompare;
   $('#btn-cmp-copy').onclick = async () => { await window.api.copy($('#cmp-sql').value); toast('已复制同步 SQL', 'ok'); };
-  $('#btn-cmp-toquery').onclick = () => { if (!$('#cmp-sql').value.trim()) { toast('请先执行对比', 'err'); return; } $('#sql-editor').value = $('#cmp-sql').value; saveActiveQTab(); $('#cmp-modal').classList.add('hidden'); switchTab('query'); toast('已载入到查询编辑器'); };
+  $('#btn-cmp-toquery').onclick = () => { if (!$('#cmp-sql').value.trim()) { toast('请先执行对比', 'err'); return; } $('#cmp-modal').classList.add('hidden'); openInEditor($('#cmp-sql').value, { db: $('#cmp-tgt-db').value }); toast('已载入到查询编辑器'); };
   $('#btn-cmp-close').onclick = () => $('#cmp-modal').classList.add('hidden');
   $('#cmp-modal').addEventListener('click', (e) => { if (e.target.id === 'cmp-modal') $('#cmp-modal').classList.add('hidden'); });
 
@@ -2134,16 +2276,76 @@ function bindEvents() {
   $('#history-filter').oninput = renderHistory;
   $('#btn-history-clear').onclick = async () => { historyCache = await window.api.historyClear(); renderHistory(); toast('已清空历史'); };
 
-  $('#modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
   $('#row-modal').addEventListener('click', (e) => { if (e.target.id === 'row-modal') $('#row-modal').classList.add('hidden'); });
-  $('#insert-modal').addEventListener('click', (e) => { if (e.target.id === 'insert-modal') $('#insert-modal').classList.add('hidden'); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); $('#row-modal').classList.add('hidden'); $('#insert-modal').classList.add('hidden'); $('#dump-modal').classList.add('hidden'); $('#chart-modal').classList.add('hidden'); $('#col-modal').classList.add('hidden'); $('#idx-modal').classList.add('hidden'); $('#fk-modal').classList.add('hidden'); $('#cmp-modal').classList.add('hidden'); $('#import-modal').classList.add('hidden'); $('#qb-modal').classList.add('hidden'); $('#ctx-menu').classList.add('hidden'); } });
+  // 数据页：切换表即加载；切换库清空表选择
+  $('#data-table-select').onchange = () => { if ($('#data-table-select').value) { $('#data-where').value = ''; loadData(true); } };
+
+  // 侧栏过滤
+  $('#tree-filter').oninput = renderTree;
+  $('#tree-filter').onkeydown = (e) => { if (e.key === 'Escape' && e.target.value) { e.stopPropagation(); e.target.value = ''; renderTree(); } };
+
+  // 弹窗内按 Enter 提交（带下拉候选的输入框除外，避免与选择候选冲突）
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.isComposing) return;
+    const t = e.target;
+    if (!(t instanceof HTMLInputElement) || t.hasAttribute('list') || t.type === 'checkbox') return;
+    const overlay = t.closest('.modal-overlay');
+    const btnId = overlay && MODAL_SUBMIT[overlay.id];
+    if (!btnId) return;
+    e.preventDefault();
+    const btn = $('#' + btnId); if (btn && !btn.disabled) btn.click();
+  });
+  document.addEventListener('keydown', handleGlobalKeys);
+}
+
+// 各表单弹窗对应的提交按钮
+const MODAL_SUBMIT = {
+  'modal': 'btn-save', 'insert-modal': 'btn-insert-save', 'col-modal': 'btn-col-save',
+  'idx-modal': 'btn-idx-save', 'fk-modal': 'btn-fk-save', 'dump-modal': 'btn-dump-ok',
+};
+// 当前最上层（DOM 中最后一个）可见的弹窗
+function topModal() {
+  const open = $$('.modal-overlay').filter((m) => !m.classList.contains('hidden'));
+  return open.length ? open[open.length - 1] : null;
+}
+// Esc：依次关闭 右键菜单 → 补全 → 最上层弹窗（一次只关一层）
+function handleEscape() {
+  const menu = $('#ctx-menu');
+  if (!menu.classList.contains('hidden')) { menu.classList.add('hidden'); return true; }
+  if (acVisible()) { hideAc(); return true; }
+  const m = topModal();
+  if (m) { m.classList.add('hidden'); return true; }
+  return false;
+}
+function currentPanel() { const t = $('.tab.active'); return t ? t.dataset.tab : ''; }
+// 全局快捷键
+function handleGlobalKeys(e) {
+  if (e.key === 'Escape') { if (handleEscape()) e.preventDefault(); return; }
+  if (topModal()) return; // 弹窗打开时不响应其它全局快捷键
+  const ctrl = e.ctrlKey || e.metaKey;
+  const wsOpen = !$('#workspace').classList.contains('hidden');
+  if (ctrl && !e.shiftKey && (e.key === 't' || e.key === 'T') && wsOpen) {
+    e.preventDefault(); switchTab('query'); saveActiveQTab(); newQTab(); $('#sql-editor').focus(); return;
+  }
+  if (ctrl && !e.shiftKey && (e.key === 'w' || e.key === 'W') && wsOpen && currentPanel() === 'query') {
+    e.preventDefault(); if (state.activeQTab) closeQTab(state.activeQTab); return;
+  }
+  if (e.key === 'F5' && wsOpen) {
+    e.preventDefault();
+    const p = currentPanel();
+    if (p === 'query') runQuery();
+    else if (p === 'data' && $('#data-table-select').value) loadData(false);
+    else if (p === 'structure') loadStructure();
+    else if (p === 'history') loadHistory();
+    return;
+  }
+  if (ctrl && e.shiftKey && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); const f = $('#tree-filter'); f.focus(); f.select(); }
 }
 
 // ====================== 启动 ======================
 initTheme();
 bindEvents();
 initResizer();
-newQTab();
+restoreQTabs();
 loadSchemaPanel();
 refreshConnections();
