@@ -109,6 +109,21 @@
 - 执行过的 SQL 自动持久化（去重、上限 200 条）。
 - 历史面板可搜索、点击载入到查询编辑器、一键清空。
 
+### MCP 服务（让 AI 助手访问数据库）
+- 侧边栏 🤖 按钮打开「MCP 服务」设置：启用后，Claude Code、Claude Desktop、Cursor 等支持 [MCP](https://modelcontextprotocol.io) 的 AI 助手可以通过本客户端已保存的连接查看结构、执行查询。
+- 提供 5 个工具：`list_connections`、`list_databases`、`list_tables`、`describe_table`、`run_query`。
+- **按连接授权**，默认全部不开放：
+  - 只读：仅允许单条 `SELECT / SHOW / DESCRIBE / EXPLAIN / WITH` 等查询，并在只读事务中执行（MySQL `START TRANSACTION READ ONLY`、PostgreSQL `BEGIN READ ONLY`；SQLite 读的是临时副本，不回写文件）。
+  - 可写（每次确认）：修改语句执行前在客户端弹原生确认框，显示完整 SQL，由你决定执行或拒绝。
+  - 可写（不确认）：直接执行，慎用。
+- 查询结果默认最多返回 200 行（`max_rows` 可调，上限 1000），超长单元格会截断。
+- 服务只监听 `127.0.0.1`，需 Bearer 令牌；连接密码只在主进程解密，不会发给 AI。弹窗内可查看最近调用记录、重新生成令牌、修改端口（默认 17666）。
+- 接入方式（弹窗里可一键复制，已填好地址与令牌）：
+  - **Claude Code**：`claude mcp add --scope user --transport http yemysql http://127.0.0.1:17666/mcp --header "Authorization: Bearer <令牌>"`
+  - **Claude Desktop**：通过 stdio 桥接 `src/main/mcp-bridge.js`（用客户端自身以 `ELECTRON_RUN_AS_NODE=1` 运行，无需另装 Node），把生成的 JSON 合并进 `claude_desktop_config.json`。
+  - **其他客户端**：Streamable HTTP，地址 `http://127.0.0.1:<端口>/mcp`，请求头 `Authorization: Bearer <令牌>`。
+- 使用 MCP 时需保持本客户端运行。
+
 ### 其他
 - 可拖拽调节侧边栏宽度。
 - 底部状态栏显示连接信息、服务器版本、操作提示。
@@ -143,11 +158,14 @@ npm run dist     # 打包为 Windows 安装包（release/MySQLClient-Setup-<版�
 ```
 src/
   main/main.js        # 主进程：窗口、IPC、mysql2 连接、导出、历史
+  main/mcp.js         # MCP 服务（Streamable HTTP、工具实现、只读判定）
+  main/mcp-bridge.js  # MCP stdio 桥接（供 Claude Desktop 等使用）
   preload/preload.js  # 安全 IPC 桥接（contextIsolation）
   renderer/
     index.html        # 界面结构
     styles.css        # 深色主题样式
     renderer.js       # 前端逻辑（对象树、结果视图、历史、右键菜单等）
+    mcp.js            # MCP 服务设置弹窗
 scripts/smoke.js      # 冒烟测试脚本
 ```
 

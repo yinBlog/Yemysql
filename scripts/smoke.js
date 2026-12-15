@@ -261,6 +261,17 @@ app.whenReady().then(async () => {
         };
       } catch(e){ return 'ERR:'+e.message; } })(),
       // 可视化构建器：勾字段 + 条件 + 排序 + 限制 → 生成 SQL
+      // MCP 服务弹窗：打开后渲染连接权限下拉与接入配置
+      mcpUI: await (async () => { try {
+        await openMcpModal();
+        const open = !document.querySelector('#mcp-modal').classList.contains('hidden');
+        const snippetUrl = document.querySelector('#mcp-snippet').value.includes('/mcp');
+        const tokenMasked = !document.querySelector('#mcp-snippet').value.includes(mcpInfo.config.token);
+        mcpClient = 'claude-desktop'; renderMcp();
+        const desktop = JSON.parse(document.querySelector('#mcp-snippet').value).mcpServers.yemysql.env.ELECTRON_RUN_AS_NODE === '1';
+        closeMcpModal();
+        return { open, snippetUrl, tokenMasked, desktop, api: typeof window.api.mcpSet === 'function' };
+      } catch(e){ return 'ERR:'+e.message; } })(),
       qbApi: typeof openQueryBuilder === 'function' && !!document.querySelector('#qb-modal'),
       qbBuild: (() => { try {
         qb.table = 'users'; qb.cols = [{name:'id',type:'int'},{name:'name',type:'varchar'}];
@@ -283,6 +294,90 @@ app.whenReady().then(async () => {
     errors.push('[executeJavaScript] ' + e.message);
   }
 
+  // MCP 服务端到端：临时 SQLite 库 + 真实 HTTP 服务 + stdio 桥接
+  try { if (result) result.mcp = await mcpSmoke(); } catch (e) { errors.push('[mcp] ' + e.stack); }
+
   console.log('SMOKE_RESULT=' + JSON.stringify({ result, errors }));
   app.quit();
 });
+
+async function mcpSmoke() {
+  const os = require('os');
+  const fs = require('fs');
+  const { spawn } = require('child_process');
+  const { createMcpService, bridgePath } = require('../src/main/mcp.js');
+  const { createDriver } = require('../src/main/drivers.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-smoke-'));
+  const dbFile = path.join(dir, 't.db');
+  const conns = [
+    { id: 'c1', name: '本地库', type: 'sqlite', database: dbFile },
+    { id: 'c2', name: '未开放', type: 'sqlite', database: dbFile },
+  ];
+  // 准备数据
+  const d = createDriver('sqlite'); const raw = await d.connect(conns[0]);
+  await d.exec(raw, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users (name) VALUES ('a'),('b'),('c');"); await d.end(raw);
+
+  let confirmAnswer = false, confirmCalls = 0;
+  const svc = createMcpService({
+    configFile: path.join(dir, 'mcp.json'), loadConnections: () => conns,
+    withStoredPassword: (id) => conns.find((c) => c.id === id), createDriver,
+    confirmWrite: async () => { confirmCalls++; return confirmAnswer; },
+  });
+  const r0 = await svc.setConfig({ port: 0, enabled: true, perms: { c1: 'read' } });
+  const url = r0.status.url, token = svc.getConfig().token;
+  let rid = 0;
+  const rpc = async (method, params, tok = token) => {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: 'Bearer ' + tok }, body: JSON.stringify({ jsonrpc: '2.0', id: ++rid, method, params }) });
+    return { status: res.status, body: res.status === 202 ? null : await res.json() };
+  };
+  const call = async (name, args) => { const r = await rpc('tools/call', { name, arguments: args }); const x = r.body.result; return { err: !!x.isError, text: x.content[0].text }; };
+  const json = (x) => JSON.parse(x.text);
+
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } });
+  const notif = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) });
+  const tools = (await rpc('tools/list')).body.result.tools.map((t) => t.name);
+  const unauth = (await rpc('tools/list', {}, 'bad')).status;
+  const listConns = json(await call('list_connections', {}));
+  const tables = json(await call('list_tables', { connection: '本地库' }));
+  const desc = json(await call('describe_table', { connection: 'c1', table: 'users' }));
+  const sel = json(await call('run_query', { connection: 'c1', sql: 'SELECT * FROM users ORDER BY id', max_rows: 2 }));
+  const hidden = await call('list_tables', { connection: 'c2' });
+  const roWrite = await call('run_query', { connection: 'c1', sql: "DELETE FROM users" });
+  const roMulti = await call('run_query', { connection: 'c1', sql: "SELECT 1; DELETE FROM users" });
+  await svc.setConfig({ perms: { c1: 'write' } });
+  confirmAnswer = false;
+  const denied = await call('run_query', { connection: 'c1', sql: "INSERT INTO users (name) VALUES ('d')" });
+  confirmAnswer = true;
+  const ins = json(await call('run_query', { connection: 'c1', sql: "INSERT INTO users (name) VALUES ('d')" }));
+  const after = json(await call('run_query', { connection: 'c1', sql: 'SELECT COUNT(*) AS n FROM users' }));
+
+  // stdio 桥接：以 ELECTRON_RUN_AS_NODE 方式运行，发送 initialize + tools/list
+  const bridge = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [bridgePath(path.join(__dirname, '..'))], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', YEMYSQL_MCP_URL: url, YEMYSQL_MCP_TOKEN: token } });
+    let out = '';
+    p.stdout.on('data', (b) => { out += b; });
+    p.on('close', () => { const lines = out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); resolve({ lines: lines.length, init: !!(lines[0] && lines[0].result && lines[0].result.serverInfo), tools: lines[1] && lines[1].result ? lines[1].result.tools.length : 0 }); });
+    p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'b', version: '1' } } }) + '\n');
+    p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    setTimeout(() => { p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n'); p.stdin.end(); }, 200);
+  });
+  await svc.stop();
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+
+  return {
+    initOk: init.body.result.protocolVersion === '2025-06-18' && init.body.result.capabilities.tools !== undefined,
+    notif202: notif.status === 202,
+    tools: tools.length === 5,
+    unauth401: unauth === 401,
+    listConns: listConns.length === 1 && listConns[0].permission === 'read' && !('password' in listConns[0]),
+    tables: tables.some((t) => t.name === 'users'),
+    desc: desc.columns.length === 2 && desc.ddl.includes('CREATE TABLE'),
+    selLimit: sel.rowCount === 2 && sel.truncated === true,
+    hiddenRejected: hidden.err,
+    readOnlyBlocksWrite: roWrite.err && roMulti.err,
+    writeDenied: denied.err,
+    writeOk: ins.affectedRows === 1 && after.rows[0].n === 4 && confirmCalls === 2,
+    log: svc.getLog().length > 0,
+    bridge,
+  };
+}

@@ -605,3 +605,46 @@ ipcMain.handle('history:add', (_e, entry) => {
 });
 
 ipcMain.handle('history:clear', () => { writeJson(HISTORY_FILE, []); return []; });
+
+// ====================== MCP 服务（供 Claude 等 AI 助手使用） ======================
+const { createMcpService, bridgePath } = require('./mcp');
+const mcp = createMcpService({
+  configFile: path.join(app.getPath('userData'), 'mcp.json'),
+  loadConnections,
+  withStoredPassword,
+  createDriver,
+  // 可写连接执行修改语句前，在主进程弹原生确认框
+  async confirmWrite({ conn, database, sql }) {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    if (win) { if (win.isMinimized()) win.restore(); win.flashFrame(true); }
+    const text = sql.length > 1500 ? sql.slice(0, 1500) + '\n…' : sql;
+    const opts = {
+      type: 'warning', buttons: ['拒绝', '执行'], defaultId: 0, cancelId: 0, noLink: true,
+      title: 'MCP 写操作确认', message: 'AI 助手请求通过 MCP 执行修改语句',
+      detail: `连接：${conn.name || conn.id}${database ? '\n数据库：' + database : ''}\n\n${text}`,
+    };
+    const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts);
+    if (win) win.flashFrame(false);
+    return response === 1;
+  },
+  onChange() { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('mcp:changed'); },
+});
+if (process.env.MYSQL_SMOKE !== '1') app.whenReady().then(() => mcp.init());
+app.on('before-quit', () => { mcp.stop(); });
+
+function mcpInfo() {
+  return {
+    ok: true,
+    config: mcp.getConfig(),
+    status: mcp.getStatus(),
+    connections: loadConnections().map((c) => ({ id: c.id, name: c.name || '', type: c.type || 'mysql', group: c.group || '' })),
+    // stdio 桥接：用本程序（以 Node 模式）运行 mcp-bridge.js
+    bridge: { command: process.execPath, script: bridgePath(app.getAppPath()) },
+  };
+}
+ipcMain.handle('mcp:get', () => mcpInfo());
+ipcMain.handle('mcp:set', async (_e, patch) => {
+  try { await mcp.setConfig(patch); return mcpInfo(); }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('mcp:log', () => mcp.getLog());

@@ -43,6 +43,14 @@ The exception: MySQL-specific DDL and dump code in `main.js` (column/index/FK op
 
 **PostgreSQL specifics:** one connection = one database; the tree's "database" level maps to **schemas** within that database (`useDatabase` sets `search_path`).
 
+### MCP server
+
+`main/mcp.js` exports `createMcpService(deps)`; `main.js` creates one instance at the bottom of the file and wires `mcp:get/set/log` IPC plus a `mcp:changed` push event. It serves MCP over Streamable HTTP (plain JSON responses, no SSE) on `127.0.0.1:<port>/mcp` with a Bearer token; settings (enabled, port, token, per-connection `perms`) live in `userData/mcp.json`. `main/mcp-bridge.js` is a dependency-free stdio↔HTTP bridge for stdio-only clients, run via `ELECTRON_RUN_AS_NODE=1 <exe>`; it is in `asarUnpack`.
+
+- MCP uses **its own** connections (not the UI's `pools`), serialized per connection and closed after 5 min idle. SQLite is reloaded from file on every call so it never clobbers the UI's in-memory copy.
+- Permissions per connection: `off` (default) / `read` / `write` (native confirm dialog per modifying statement) / `write-auto`. Read mode relies on `classifySql()` (single statement, whitelisted head keyword, checked under both backslash-escape interpretations) **and** a read-only transaction (pg also uses the extended protocol, which rejects multi-statement strings).
+- The renderer side is `renderer/mcp.js`, loaded after `renderer.js` and using its globals. The smoke test runs an end-to-end MCP check (`mcpSmoke()` in `scripts/smoke.js`) against a temp SQLite DB, including the stdio bridge.
+
 ### IPC conventions
 
 - Handlers are `ipcMain.handle` and return either `{ ok: true, ... }` or `{ ok: false, error: e.message }` (or `{ ok: false, canceled: true }` when a native confirm is declined). Renderer code branches on `r.ok`. Follow this shape for new handlers.

@@ -460,3 +460,40 @@ table.grid td .cell-input {
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--surface-2); border-radius: 5px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- MCP 服务 ---------- */
+#btn-mcp { position: relative; }
+#btn-mcp.mcp-on::after { content: ''; position: absolute; right: 3px; top: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
+#btn-mcp.mcp-err::after { content: ''; position: absolute; right: 3px; top: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--red); }
+.mcp-modal { width: 720px; max-height: 90vh; overflow-y: auto; }
+.mcp-state { font-size: 12px; font-weight: 500; margin-left: 8px; padding: 2px 8px; border-radius: 10px; background: var(--surface); color: var(--text-mute); }
+.mcp-state.on { background: var(--green); color: var(--on-accent); }
+.mcp-state.err { background: var(--red); color: var(--on-accent); }
+.mcp-desc { font-size: 12.5px; color: var(--text-dim); line-height: 1.6; margin: -6px 0 12px; }
+.mcp-row { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.mcp-row .spacer, .mcp-sec .spacer { flex: 1; }
+.mcp-row .ck { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); cursor: pointer; }
+.mcp-port { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-dim); }
+.mcp-port input { width: 86px; background: var(--bg-3); color: var(--text); border: 1px solid var(--surface); border-radius: 6px; padding: 5px 8px; font-size: 13px; }
+.mcp-kv code { background: var(--bg-3); border: 1px solid var(--surface); border-radius: 6px; padding: 4px 8px; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; user-select: text; }
+.mcp-k { font-size: 12px; color: var(--text-mute); }
+.mcp-sec { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; margin: 16px 0 8px; padding-top: 12px; border-top: 1px solid var(--surface); }
+.mcp-hint { font-size: 11.5px; font-weight: 400; color: var(--text-mute); }
+.mcp-tip { margin: -4px 0 6px; line-height: 1.5; }
+.mcp-conns { display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; }
+.mcp-conn { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 6px; background: var(--bg-2); }
+.mcp-conn .mc-name { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-conn .mc-type { font-size: 11px; color: var(--text-mute); }
+.mcp-conn select { width: 170px; }
+.mcp-conn select.perm-read { color: var(--green); }
+.mcp-conn select.perm-write, .mcp-conn select.perm-write-auto { color: var(--yellow); }
+.mcp-snippet { height: 150px; }
+.mcp-log { max-height: 160px; overflow-y: auto; font-size: 12px; background: var(--bg-2); border-radius: 6px; padding: 4px 0; }
+.mcp-log .ml-row { display: flex; gap: 8px; padding: 3px 10px; align-items: baseline; }
+.mcp-log .ml-time { color: var(--text-mute); flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.mcp-log .ml-tool { color: var(--accent); flex-shrink: 0; }
+.mcp-log .ml-conn { color: var(--text-dim); flex-shrink: 0; }
+.mcp-log .ml-sql { flex: 1; font-family: "Cascadia Code", Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.mcp-log .ml-msg.ok { color: var(--green); flex-shrink: 0; }
+.mcp-log .ml-msg.err { color: var(--red); flex-shrink: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mcp-log .ml-empty { color: var(--text-mute); padding: 6px 10px; }

@@ -50,4 +50,10 @@ contextBridge.exposeInMainWorld('api', {
   historyList: () => ipcRenderer.invoke('history:list'),
   historyAdd: (entry) => ipcRenderer.invoke('history:add', entry),
   historyClear: () => ipcRenderer.invoke('history:clear'),
+
+  // MCP 服务
+  mcpGet: () => ipcRenderer.invoke('mcp:get'),
+  mcpSet: (patch) => ipcRenderer.invoke('mcp:set', patch),
+  mcpLog: () => ipcRenderer.invoke('mcp:log'),
+  onMcpChanged: (cb) => { const fn = () => cb(); ipcRenderer.on('mcp:changed', fn); return () => ipcRenderer.removeListener('mcp:changed', fn); },
 });
