@@ -252,7 +252,9 @@ class ResultView {
     let done = false;
     const finish = async (save) => {
       if (done) return; done = true;
-      if (save && this.onCommitCell) await this.onCommitCell(row, col, input.value);
+      // 值未改动不提交：否则双击 NULL 单元格再点开会被悄悄改成空字符串
+      const unchanged = input.value === ((cur === null || cur === undefined) ? '' : String(cur));
+      if (save && !unchanged && this.onCommitCell) await this.onCommitCell(row, col, input.value);
       this.render();
     };
     input.onkeydown = (e) => {
@@ -462,9 +464,11 @@ function activateConnection(c) {
   $('#empty-state').classList.add('hidden');
   $('#workspace').classList.remove('hidden');
   const ts = treeState(c.id);
-  $('#ws-info').textContent = `${c.user}@${c.host}:${c.port}`;
-  const typeLabel = { mysql: 'MySQL', mariadb: 'MariaDB', postgres: 'PostgreSQL' }[ts.dbType || c.type || 'mysql'] || 'DB';
-  $('#sb-conn').textContent = `${c.name || c.host}  ·  ${c.user}@${c.host}:${c.port}`;
+  const isSqlite = (ts.dbType || c.type) === 'sqlite';
+  const where = isSqlite ? (c.database || '') : `${c.user}@${c.host}:${c.port}`; // SQLite 没有主机/用户，显示文件路径
+  $('#ws-info').textContent = where;
+  const typeLabel = { mysql: 'MySQL', mariadb: 'MariaDB', postgres: 'PostgreSQL', sqlite: 'SQLite' }[ts.dbType || c.type || 'mysql'] || 'DB';
+  $('#sb-conn').textContent = `${c.name || c.host}  ·  ${where}`;
   $('#sb-version').textContent = (ts.version ? `${typeLabel} · ${String(ts.version).slice(0, 40)}` : typeLabel);
   fillDbSelects(c.id);
 }
@@ -1616,12 +1620,14 @@ async function testConn() {
   const cfg = collectForm(), msg = $('#modal-msg');
   msg.textContent = '测试中…'; msg.className = 'modal-msg';
   const res = await window.api.test(cfg);
-  if (res.ok) { msg.textContent = '✓ 连接成功 · MySQL ' + (res.version || ''); msg.className = 'modal-msg ok'; }
+  if (res.ok) { msg.textContent = '✓ 连接成功 · ' + ({ mysql: 'MySQL ', mariadb: 'MariaDB ' }[cfg.type] || '') + (res.version || ''); msg.className = 'modal-msg ok'; }
   else { msg.textContent = '✗ ' + res.error; msg.className = 'modal-msg err'; }
 }
 async function saveConn() {
   const cfg = collectForm();
-  if (!cfg.host || !cfg.user) { $('#modal-msg').textContent = '主机和用户名必填'; $('#modal-msg').className = 'modal-msg err'; return; }
+  if (cfg.type === 'sqlite') { // SQLite 只需要数据库文件，没有主机/用户名
+    if (!cfg.database) { $('#modal-msg').textContent = '请选择 SQLite 数据库文件'; $('#modal-msg').className = 'modal-msg err'; return; }
+  } else if (!cfg.host || !cfg.user) { $('#modal-msg').textContent = '主机和用户名必填'; $('#modal-msg').className = 'modal-msg err'; return; }
   const saved = await window.api.saveConnection(cfg);
   if (cfg.id) { const ts = treeState(cfg.id); ts.connected = false; ts.dbsLoaded = false; ts.dbs = new Map(); }
   closeModal(); await refreshConnections(); toast('已保存连接：' + saved.name, 'ok');

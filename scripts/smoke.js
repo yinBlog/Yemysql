@@ -278,10 +278,45 @@ app.whenReady().then(async () => {
           order: /ORDER BY \`id\` DESC/.test(sql), limit: /LIMIT 50;/.test(sql),
         };
       } catch(e){ return 'ERR:'+e.message; } })(),
+      // 编辑单元格：值未改动时失焦不应提交（NULL 不能被悄悄改成空字符串）
+      editNoop: await (async () => { try {
+        let commits = 0;
+        const v = new ResultView(document.querySelector('#query-result'), { name:'t', onCommitCell: async () => { commits++; return true; } });
+        v.editable = true; v.setData(['id','nm'], [{ id:1, nm:null }]);
+        const td = document.querySelector('#query-result tbody td[data-col="nm"]');
+        v.startEdit(td, v.rows[0], 'nm');
+        document.querySelector('#query-result .cell-input').blur();
+        await new Promise((r) => setTimeout(r, 0));
+        return commits === 0;
+      } catch(e){ return 'ERR:'+e.message; } })(),
     }; })()`);
   } catch (e) {
     errors.push('[executeJavaScript] ' + e.message);
   }
+
+  // 主进程侧：SQLite 驱动（多语句落盘、0 行 SELECT 列名、空表浏览列名、清空表）
+  try {
+    const fs = require('fs'), os = require('os');
+    const { createDriver } = require('../src/main/drivers.js');
+    const file = path.join(os.tmpdir(), 'mysqlclient_smoke_' + Date.now() + '.db');
+    const d = createDriver('sqlite');
+    let raw = await d.connect({ database: file });
+    await d.query(raw, 'CREATE TABLE t (id INTEGER PRIMARY KEY, nm TEXT)');
+    const emptySelect = await d.query(raw, 'SELECT * FROM t');
+    const emptyBrowse = await d.browse(raw, { table: 't', limit: 10, offset: 0 });
+    const multi = await d.query(raw, "INSERT INTO t (nm) VALUES ('a'); SELECT * FROM t");
+    await d.end(raw); raw = await d.connect({ database: file });
+    const persisted = (await d.query(raw, 'SELECT COUNT(*) n FROM t')).rows[0].n;
+    await d.truncate(raw, 'main', 't');
+    const truncated = (await d.query(raw, 'SELECT COUNT(*) n FROM t')).rows[0].n;
+    await d.end(raw); try { fs.unlinkSync(file); } catch (_) {}
+    if (result) result.sqliteDriver = {
+      emptySelectCols: emptySelect.kind === 'select' && emptySelect.columns.length === 2,
+      emptyBrowseCols: emptyBrowse.columns.length === 2,
+      multiSelect: multi.kind === 'select' && multi.rows.length === 1,
+      persisted: persisted === 1, truncated: truncated === 0,
+    };
+  } catch (e) { errors.push('[sqliteDriver] ' + e.message); }
 
   console.log('SMOKE_RESULT=' + JSON.stringify({ result, errors }));
   app.quit();
