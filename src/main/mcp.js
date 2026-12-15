@@ -450,6 +450,11 @@ function createMcpService(deps) {
   return {
     init: () => (config.enabled ? start() : Promise.resolve(getStatus())),
     start, stop, setConfig, getConfig, getStatus,
+    // 连接被编辑（地址 / 密码可能已变）后断开 MCP 自有连接，下次调用按新配置重连；remove=true 时（连接被删除）同时清掉权限
+    async forgetConn(id, { remove = false } = {}) {
+      await dropPool(id);
+      if (remove && config.perms[id]) { delete config.perms[id]; writeConfig(config); }
+    },
     getLog: () => log.slice(),
     handleMessage, callTool,
   };

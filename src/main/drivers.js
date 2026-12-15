@@ -283,7 +283,15 @@ async function ensureSqlJs() {
 }
 function sqliteDriver() {
   const q = qPg; // SQLite 用双引号引用标识符
-  const persist = (raw) => { if (raw.file) fs.writeFileSync(raw.file, Buffer.from(raw.db.export())); };
+  // 是否处于未提交的事务中：此时 sql.js 无法导出（会抛 busy），要等 COMMIT 时再落盘
+  const inTxn = (raw) => { try { raw.db.run('BEGIN'); raw.db.run('ROLLBACK'); return false; } catch (_) { return true; } };
+  // 文件签名（修改时间 + 大小）：用于发现文件被其他进程（如 MCP 服务、外部工具）改写
+  const fileSig = (file) => { try { const st = fs.statSync(file); return st.mtimeMs + ':' + st.size; } catch (_) { return ''; } };
+  const persist = (raw) => {
+    if (!raw.file || inTxn(raw)) return;
+    fs.writeFileSync(raw.file, Buffer.from(raw.db.export()));
+    raw.sig = fileSig(raw.file);
+  };
   const toRows = (rs) => rs.values.map((v) => Object.fromEntries(rs.columns.map((c, i) => [c, v[i]])));
   return {
     type: 'sqlite', q,
@@ -296,11 +304,13 @@ function sqliteDriver() {
       let data = null;
       if (file && fs.existsSync(file)) data = fs.readFileSync(file);
       const db = new SQL.Database(data);
-      return { db, file };
+      return { db, file, sig: file ? fileSig(file) : '' };
     },
     async end(raw) { try { raw.db.close(); } catch (_) {} },
     onLost() { /* 本地文件，无断线 */ },
-    alive() { return true; },
+    // 内存副本与文件不一致（文件被 MCP 服务或其他程序改写）时视为失效，由 getConn 重新从文件载入，
+    // 否则下次写入会用旧副本覆盖别人的修改。未提交的事务中不重载，以免丢掉事务。
+    alive(raw) { return !raw.file || fileSig(raw.file) === raw.sig || inTxn(raw); },
     async version() { const SQL = await ensureSqlJs(); const d = new SQL.Database(); const r = d.exec('SELECT sqlite_version()'); d.close(); return 'SQLite ' + (r[0] ? r[0].values[0][0] : ''); },
     async useDatabase() { /* 单库，无操作 */ },
     async databases() { return ['main']; },
