@@ -25,6 +25,7 @@ function mysqlDriver(type) {
         multipleStatements: true, dateStrings: true, connectTimeout: 10000,
         // JSON 列按原始字符串返回：否则 mysql2 解析成对象，表格里显示成 [object Object]，编辑/导出也会出错
         jsonStrings: true,
+        enableKeepAlive: true, keepAliveInitialDelay: 10000, // TCP 保活，尽早发现失效连接
       };
       if (cfg.ssl) c.ssl = { rejectUnauthorized: false };
       return await mysql.createConnection(c);
@@ -33,6 +34,7 @@ function mysqlDriver(type) {
     // 连接意外断开（服务器重启 / wait_timeout 等）：注册监听，避免未处理的 'error' 事件导致主进程崩溃
     onLost(c, cb) { c.on('error', cb); c.on('end', cb); },
     alive(c) { const core = c.connection; return !(core && (core._fatalError || core._closing)); },
+    async ping(c) { await c.ping(); },
     async version(c) { const [r] = await c.query('SELECT VERSION() v'); return r[0].v; },
     async useDatabase(c, db) { await c.query('USE ' + q(db)); },
     async databases(c) { const [r] = await c.query('SHOW DATABASES'); return r.map((x) => Object.values(x)[0]); },
@@ -135,6 +137,7 @@ function pgDriver() {
         host: cfg.host || '127.0.0.1', port: Number(cfg.port) || 5432,
         user: cfg.user || 'postgres', password: cfg.password || '', database: cfg.database || 'postgres',
         ssl: cfg.ssl ? { rejectUnauthorized: false } : undefined, connectionTimeoutMillis: 10000,
+        keepAlive: true, keepAliveInitialDelayMillis: 10000, // TCP 保活
       });
       await client.connect();
       return client;
@@ -142,6 +145,7 @@ function pgDriver() {
     async end(c) { await c.end(); },
     onLost(c, cb) { c.on('error', cb); c.on('end', cb); },
     alive(c) { return !c._ending && c._queryable !== false; },
+    async ping(c) { await c.query('SELECT 1'); },
     async version(c) { const r = await c.query('SELECT version() v'); return r.rows[0].v; },
     async useDatabase(c, db) { await c.query('SET search_path TO ' + q(db)); }, // pg：库内 schema
     async databases(c) {
