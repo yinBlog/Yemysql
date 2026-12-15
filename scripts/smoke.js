@@ -23,6 +23,8 @@ app.whenReady().then(async () => {
   win.webContents.on('render-process-gone', (_e, d) => errors.push('[render-gone] ' + JSON.stringify(d)));
   win.webContents.on('preload-error', (_e, p, err) => errors.push('[preload-error] ' + err.message));
 
+  // 清掉上次运行残留的 localStorage（查询标签持久化等），保证结果可复现
+  await win.webContents.session.clearStorageData({ storages: ['localstorage'] });
   await win.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'index.html'));
   await new Promise((r) => setTimeout(r, 1500));
 
@@ -261,6 +263,17 @@ app.whenReady().then(async () => {
         };
       } catch(e){ return 'ERR:'+e.message; } })(),
       // 可视化构建器：勾字段 + 条件 + 排序 + 限制 → 生成 SQL
+      // MCP 服务弹窗：打开后渲染连接权限下拉与接入配置
+      mcpUI: await (async () => { try {
+        await openMcpModal();
+        const open = !document.querySelector('#mcp-modal').classList.contains('hidden');
+        const snippetUrl = document.querySelector('#mcp-snippet').value.includes('/mcp');
+        const tokenMasked = !document.querySelector('#mcp-snippet').value.includes(mcpInfo.config.token);
+        mcpClient = 'claude-desktop'; renderMcp();
+        const desktop = JSON.parse(document.querySelector('#mcp-snippet').value).mcpServers.yemysql.env.ELECTRON_RUN_AS_NODE === '1';
+        closeMcpModal();
+        return { open, snippetUrl, tokenMasked, desktop, api: typeof window.api.mcpSet === 'function' };
+      } catch(e){ return 'ERR:'+e.message; } })(),
       qbApi: typeof openQueryBuilder === 'function' && !!document.querySelector('#qb-modal'),
       qbBuild: (() => { try {
         qb.table = 'users'; qb.cols = [{name:'id',type:'int'},{name:'name',type:'varchar'}];
@@ -278,11 +291,193 @@ app.whenReady().then(async () => {
           order: /ORDER BY \`id\` DESC/.test(sql), limit: /LIMIT 50;/.test(sql),
         };
       } catch(e){ return 'ERR:'+e.message; } })(),
+      // 编辑单元格：值未改动时失焦不应提交（NULL 不能被悄悄改成空字符串）
+      editNoop: await (async () => { try {
+        let commits = 0;
+        const v = new ResultView(document.querySelector('#query-result'), { name:'t', onCommitCell: async () => { commits++; return true; } });
+        v.editable = true; v.setData(['id','nm'], [{ id:1, nm:null }]);
+        const td = document.querySelector('#query-result tbody td[data-col="nm"]');
+        v.startEdit(td, v.rows[0], 'nm');
+        document.querySelector('#query-result .cell-input').blur();
+        await new Promise((r) => setTimeout(r, 0));
+        return commits === 0;
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 连接表单校验：SQLite 只需文件；服务器类型需主机与用户名
+      connValidate: (() => { try {
+        return {
+          sqliteOk: validateConnForm({ type:'sqlite', database:'/tmp/a.db', host:'', user:'' }) === '',
+          sqliteNoFile: validateConnForm({ type:'sqlite', database:'' }) !== '',
+          mysqlNoHost: validateConnForm({ type:'mysql', host:'', user:'root' }) !== '',
+          sqliteAddr: connAddr({ type:'sqlite', database:'/data/x/app.db' }),
+        };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 载入 SQL 到编辑器：当前标签有内容时新开标签，不覆盖；空标签则直接填入
+      openInEditor: (() => { try {
+        const el = document.querySelector('#sql-editor');
+        el.value = 'SELECT 1'; saveActiveQTab();
+        const before = state.queryTabs.length;
+        openInEditor('SELECT 2');
+        const afterNew = state.queryTabs.length, kept = state.queryTabs.some(t => t.sql === 'SELECT 1'), now = el.value;
+        el.value = ''; saveActiveQTab();
+        openInEditor('SELECT 3');
+        return { newTab: afterNew === before + 1, kept, now, reuseEmpty: state.queryTabs.length === afterNew && el.value === 'SELECT 3' };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 查询标签：从 localStorage 恢复 + 重命名
+      qtabRestore: (() => { try {
+        localStorage.setItem('queryTabs', JSON.stringify({ active:'qt7', tabs:[{id:'qt3',name:'A',sql:'SELECT 1',db:''},{id:'qt7',name:'B',sql:'SELECT 2',db:''}] }));
+        restoreQTabs();
+        const r = { count: state.queryTabs.length, active: state.activeQTab, editor: document.querySelector('#sql-editor').value };
+        renameQTab('qt7');
+        const input = document.querySelector('#qtabs .qt-rename');
+        input.value = '订单统计'; input.dispatchEvent(new KeyboardEvent('keydown', { key:'Enter' }));
+        r.renamed = state.queryTabs.find(t => t.id === 'qt7').name;
+        newQTab(); r.nextId = state.activeQTab; // 编号应接着已恢复的最大编号
+        closeQTab(r.nextId);
+        return r;
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 侧栏过滤：只显示命中的表
+      treeFilter: (() => { try {
+        state.connections = [{ id:'f1', name:'本地', host:'h', user:'u', port:3306 }, { id:'f2', name:'其它', host:'h', user:'u', port:3306 }];
+        state.tree.set('f1', { expanded:true, connected:true, dbsLoaded:true, version:'', dbs: new Map([['shop', { expanded:true, tables:[{name:'orders'},{name:'users'},{name:'order_items'}] }]]) });
+        document.querySelector('#tree-filter').value = 'order';
+        renderTree();
+        const tables = [...document.querySelectorAll('#tree .lvl-table .label')].map(x => x.textContent);
+        const conns = document.querySelectorAll('#tree .lvl-conn').length;
+        document.querySelector('#tree-filter').value = ''; renderTree();
+        return { tables, conns, allBack: document.querySelectorAll('#tree .lvl-table').length };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // Esc 只关闭最上层弹窗
+      escTopOnly: (() => { try {
+        document.querySelector('#modal').classList.remove('hidden');
+        document.querySelector('#row-modal').classList.remove('hidden');
+        handleEscape();
+        const connStill = !document.querySelector('#modal').classList.contains('hidden');
+        const rowClosed = document.querySelector('#row-modal').classList.contains('hidden');
+        handleEscape();
+        return { connStill, rowClosed, allClosed: !topModal() };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // Enter 提交映射的按钮都存在
+      enterSubmit: Object.values(MODAL_SUBMIT).every(id => !!document.getElementById(id)),
+      // 数据分页器：首页/末页 + 每页行数下拉
+      dataPager: (() => { try {
+        state.data = { ...state.data, offset: 50, limit: 50, total: 120 };
+        renderPager();
+        const host = document.querySelector('#data-pager');
+        return { info: host.querySelector('.pg-info').textContent, hasLast: !!host.querySelector('[data-dp="last"]'), size: host.querySelector('#data-page-size').value };
+      } catch(e){ return 'ERR:'+e.message; } })(),
     }; })()`);
   } catch (e) {
     errors.push('[executeJavaScript] ' + e.message);
   }
 
+  // 主进程侧：SQLite 驱动（多语句落盘、0 行 SELECT 列名、空表浏览列名、清空表）
+  try {
+    const fs = require('fs'), os = require('os');
+    const { createDriver } = require('../src/main/drivers.js');
+    const file = path.join(os.tmpdir(), 'mysqlclient_smoke_' + Date.now() + '.db');
+    const d = createDriver('sqlite');
+    let raw = await d.connect({ database: file });
+    await d.query(raw, 'CREATE TABLE t (id INTEGER PRIMARY KEY, nm TEXT)');
+    const emptySelect = await d.query(raw, 'SELECT * FROM t');
+    const emptyBrowse = await d.browse(raw, { table: 't', limit: 10, offset: 0 });
+    const multi = await d.query(raw, "INSERT INTO t (nm) VALUES ('a'); SELECT * FROM t");
+    await d.end(raw); raw = await d.connect({ database: file });
+    const persisted = (await d.query(raw, 'SELECT COUNT(*) n FROM t')).rows[0].n;
+    await d.truncate(raw, 'main', 't');
+    const truncated = (await d.query(raw, 'SELECT COUNT(*) n FROM t')).rows[0].n;
+    await d.end(raw); try { fs.unlinkSync(file); } catch (_) {}
+    if (result) result.sqliteDriver = {
+      emptySelectCols: emptySelect.kind === 'select' && emptySelect.columns.length === 2,
+      emptyBrowseCols: emptyBrowse.columns.length === 2,
+      multiSelect: multi.kind === 'select' && multi.rows.length === 1,
+      persisted: persisted === 1, truncated: truncated === 0,
+    };
+  } catch (e) { errors.push('[sqliteDriver] ' + e.message); }
+
+  // MCP 服务端到端：临时 SQLite 库 + 真实 HTTP 服务 + stdio 桥接
+  try { if (result) result.mcp = await mcpSmoke(); } catch (e) { errors.push('[mcp] ' + e.stack); }
+
   console.log('SMOKE_RESULT=' + JSON.stringify({ result, errors }));
   app.quit();
 });
+
+async function mcpSmoke() {
+  const os = require('os');
+  const fs = require('fs');
+  const { spawn } = require('child_process');
+  const { createMcpService, bridgePath } = require('../src/main/mcp.js');
+  const { createDriver } = require('../src/main/drivers.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-smoke-'));
+  const dbFile = path.join(dir, 't.db');
+  const conns = [
+    { id: 'c1', name: '本地库', type: 'sqlite', database: dbFile },
+    { id: 'c2', name: '未开放', type: 'sqlite', database: dbFile },
+  ];
+  // 准备数据
+  const d = createDriver('sqlite'); const raw = await d.connect(conns[0]);
+  await d.exec(raw, "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO users (name) VALUES ('a'),('b'),('c');"); await d.end(raw);
+
+  let confirmAnswer = false, confirmCalls = 0;
+  const svc = createMcpService({
+    configFile: path.join(dir, 'mcp.json'), loadConnections: () => conns,
+    withStoredPassword: (id) => conns.find((c) => c.id === id), createDriver,
+    confirmWrite: async () => { confirmCalls++; return confirmAnswer; },
+  });
+  const r0 = await svc.setConfig({ port: 0, enabled: true, perms: { c1: 'read' } });
+  const url = r0.status.url, token = svc.getConfig().token;
+  let rid = 0;
+  const rpc = async (method, params, tok = token) => {
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', Authorization: 'Bearer ' + tok }, body: JSON.stringify({ jsonrpc: '2.0', id: ++rid, method, params }) });
+    return { status: res.status, body: res.status === 202 ? null : await res.json() };
+  };
+  const call = async (name, args) => { const r = await rpc('tools/call', { name, arguments: args }); const x = r.body.result; return { err: !!x.isError, text: x.content[0].text }; };
+  const json = (x) => JSON.parse(x.text);
+
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'smoke', version: '1' } });
+  const notif = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token }, body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) });
+  const tools = (await rpc('tools/list')).body.result.tools.map((t) => t.name);
+  const unauth = (await rpc('tools/list', {}, 'bad')).status;
+  const listConns = json(await call('list_connections', {}));
+  const tables = json(await call('list_tables', { connection: '本地库' }));
+  const desc = json(await call('describe_table', { connection: 'c1', table: 'users' }));
+  const sel = json(await call('run_query', { connection: 'c1', sql: 'SELECT * FROM users ORDER BY id', max_rows: 2 }));
+  const hidden = await call('list_tables', { connection: 'c2' });
+  const roWrite = await call('run_query', { connection: 'c1', sql: "DELETE FROM users" });
+  const roMulti = await call('run_query', { connection: 'c1', sql: "SELECT 1; DELETE FROM users" });
+  await svc.setConfig({ perms: { c1: 'write' } });
+  confirmAnswer = false;
+  const denied = await call('run_query', { connection: 'c1', sql: "INSERT INTO users (name) VALUES ('d')" });
+  confirmAnswer = true;
+  const ins = json(await call('run_query', { connection: 'c1', sql: "INSERT INTO users (name) VALUES ('d')" }));
+  const after = json(await call('run_query', { connection: 'c1', sql: 'SELECT COUNT(*) AS n FROM users' }));
+
+  // stdio 桥接：以 ELECTRON_RUN_AS_NODE 方式运行，发送 initialize + tools/list
+  const bridge = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [bridgePath(path.join(__dirname, '..'))], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', YEMYSQL_MCP_URL: url, YEMYSQL_MCP_TOKEN: token } });
+    let out = '';
+    p.stdout.on('data', (b) => { out += b; });
+    p.on('close', () => { const lines = out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); resolve({ lines: lines.length, init: !!(lines[0] && lines[0].result && lines[0].result.serverInfo), tools: lines[1] && lines[1].result ? lines[1].result.tools.length : 0 }); });
+    p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'b', version: '1' } } }) + '\n');
+    p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+    setTimeout(() => { p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n'); p.stdin.end(); }, 200);
+  });
+  await svc.stop();
+  try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+
+  return {
+    initOk: init.body.result.protocolVersion === '2025-06-18' && init.body.result.capabilities.tools !== undefined,
+    notif202: notif.status === 202,
+    tools: tools.length === 5,
+    unauth401: unauth === 401,
+    listConns: listConns.length === 1 && listConns[0].permission === 'read' && !('password' in listConns[0]),
+    tables: tables.some((t) => t.name === 'users'),
+    desc: desc.columns.length === 2 && desc.ddl.includes('CREATE TABLE'),
+    selLimit: sel.rowCount === 2 && sel.truncated === true,
+    hiddenRejected: hidden.err,
+    readOnlyBlocksWrite: roWrite.err && roMulti.err,
+    writeDenied: denied.err,
+    writeOk: ins.affectedRows === 1 && after.rows[0].n === 4 && confirmCalls === 2,
+    log: svc.getLog().length > 0,
+    bridge,
+  };
+}

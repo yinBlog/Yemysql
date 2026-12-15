@@ -14,10 +14,14 @@
         <span class="logo">🐬 MySQL</span>
         <div class="sb-actions">
           <button id="btn-compare" class="icon-btn" title="结构对比">⇄</button>
+          <button id="btn-mcp" class="icon-btn" title="MCP 服务（让 AI 助手访问数据库）">🤖</button>
           <button id="btn-theme" class="icon-btn" title="切换主题">🌙</button>
           <button id="btn-refresh-tree" class="icon-btn" title="刷新">⟳</button>
           <button id="btn-new-conn" class="icon-btn" title="新建连接">＋</button>
         </div>
+      </div>
+      <div class="tree-search">
+        <input id="tree-filter" class="tree-filter" placeholder="搜索连接 / 库 / 表…  Ctrl+Shift+F" spellcheck="false" />
       </div>
       <div id="tree" class="tree"></div>
     </aside>
@@ -31,6 +35,11 @@
           <h2>欢迎使用 MySQL 客户端</h2>
           <p>从左侧选择一个连接，或新建一个连接开始。</p>
           <button id="btn-empty-new" class="btn primary">＋ 新建连接</button>
+          <ul class="empty-tips">
+            <li>单击表名浏览数据，右键查看更多操作</li>
+            <li><kbd>Ctrl</kbd>+<kbd>↵</kbd> 执行光标所在语句 · <kbd>Ctrl</kbd>+<kbd>T</kbd> 新建查询标签 · <kbd>F5</kbd> 刷新</li>
+            <li>查询标签双击可重命名，关闭软件后内容自动保留</li>
+          </ul>
         </div>
       </div>
 
@@ -61,7 +70,7 @@
               <div class="query-toolbar">
                 <button id="btn-schema" class="btn" title="显示 / 隐藏左侧结构树">📚</button>
                 <select id="db-select" class="db-select"></select>
-                <button id="btn-run" class="btn primary" title="执行选中的 SQL；无选中时执行光标所在的语句">▶ 执行 <kbd>Ctrl+↵</kbd></button>
+                <button id="btn-run" class="btn primary" title="执行选中的 SQL；无选中时执行光标所在的语句（Ctrl+Enter / F5）">▶ 执行 <kbd>Ctrl+↵</kbd></button>
                 <button id="btn-qb" class="btn" title="可视化查询构建器：选表、勾字段、加条件，自动生成 SQL">🧩 构建器</button>
                 <button id="btn-snippets" class="btn" title="常用 SQL 模板，点击插入到光标处">📋 片段</button>
                 <button id="btn-format" class="btn">美化</button>
@@ -102,7 +111,7 @@
             <select id="data-db-select" class="db-select"></select>
             <select id="data-table-select" class="db-select"></select>
             <input id="data-where" class="where-input" placeholder="WHERE 条件（可选），如 id > 100" />
-            <button id="btn-load-data" class="btn primary">查询</button>
+            <button id="btn-load-data" class="btn primary" title="按条件重新查询（F5 刷新当前页）">查询</button>
             <button id="btn-insert-row" class="btn">＋ 新增行</button>
             <button id="btn-delete-rows" class="btn">删除选中</button>
             <button id="btn-import-data" class="btn">⭳ 导入</button>
@@ -482,11 +491,57 @@
     </div>
   </div>
 
+  <!-- MCP 服务弹窗 -->
+  <div id="mcp-modal" class="modal-overlay hidden">
+    <div class="modal wide mcp-modal">
+      <h3>MCP 服务 <span id="mcp-state" class="mcp-state"></span></h3>
+      <p class="mcp-desc">开启后，Claude、Cursor 等支持 MCP 的 AI 助手可以通过下方开放的连接查看表结构、执行查询。服务只监听本机 127.0.0.1，并需要令牌才能访问；连接密码不会发给 AI。</p>
+      <div class="mcp-row">
+        <label class="ck"><input type="checkbox" id="mcp-enabled" /> 启用 MCP 服务</label>
+        <span class="spacer"></span>
+        <label class="mcp-port">端口 <input type="number" id="mcp-port" min="1" max="65535" /></label>
+        <button id="btn-mcp-port" class="btn sm">应用</button>
+      </div>
+      <div class="mcp-row mcp-kv">
+        <span class="mcp-k">地址</span><code id="mcp-url"></code>
+        <span class="mcp-k">令牌</span><code id="mcp-token"></code>
+        <button id="btn-mcp-token-show" class="btn sm">显示</button>
+        <button id="btn-mcp-token-regen" class="btn sm" title="重新生成后，已接入的 AI 客户端需更新配置">重新生成</button>
+      </div>
+
+      <div class="mcp-sec">连接权限 <span class="mcp-hint">默认不开放；「可写」时每条修改语句都会在这里弹窗请你确认</span></div>
+      <div id="mcp-conns" class="mcp-conns"></div>
+
+      <div class="mcp-sec">接入 AI 客户端</div>
+      <div class="mcp-row">
+        <div class="seg" id="mcp-client-seg">
+          <button class="seg-btn active" data-client="claude-code">Claude Code</button>
+          <button class="seg-btn" data-client="claude-desktop">Claude Desktop</button>
+          <button class="seg-btn" data-client="http">其他（HTTP）</button>
+        </div>
+        <span class="spacer"></span>
+        <button id="btn-mcp-copy" class="btn sm">复制配置</button>
+      </div>
+      <div id="mcp-client-tip" class="mcp-hint mcp-tip"></div>
+      <textarea id="mcp-snippet" class="cmp-sql mcp-snippet" spellcheck="false" readonly></textarea>
+
+      <div class="mcp-sec">最近调用 <span class="spacer"></span><button id="btn-mcp-log-refresh" class="btn sm">刷新</button></div>
+      <div id="mcp-log" class="mcp-log"></div>
+
+      <div id="mcp-msg" class="modal-msg"></div>
+      <div class="modal-actions">
+        <div class="spacer"></div>
+        <button id="btn-mcp-close" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 右键菜单 -->
   <div id="ctx-menu" class="ctx-menu hidden"></div>
 
   <div id="toast" class="toast hidden"></div>
 
   <script src="renderer.js"></script>
+  <script src="mcp.js"></script>
 </body>
 </html>

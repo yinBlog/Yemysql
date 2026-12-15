@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, clipboard, Menu, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, Menu, safeStorage, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { createDriver } = require('./drivers');
@@ -27,10 +27,48 @@ const saveConnections = (list) => writeJson(STORE_FILE, list);
 // ---------- 活动连接 ----------
 const pools = new Map(); // connId -> { type, raw, driver }
 
+// 监听连接意外断开：标记为 lost，下次使用时自动重连
+function watchLost(w) {
+  const raw = w.raw;
+  try { w.driver.onLost(raw, () => { if (w.raw === raw) w.lost = true; }); } catch (_) {}
+}
 async function getConn(connId) {
   const w = pools.get(connId);
   if (!w) throw new Error('未连接或连接已断开，请重新连接');
+  if (w.lost || !w.driver.alive(w.raw)) {
+    // 断线自动重连（服务器重启、空闲超时等）
+    await closeWrap(w);
+    const raw = await w.driver.connect(withStoredPassword(connId));
+    w.raw = raw; w.lost = false;
+    watchLost(w);
+  }
   return w;
+}
+// 是否为「连接已断开」类错误
+function isConnError(e) {
+  if (!e) return false;
+  if (e.fatal) return true;
+  if (['PROTOCOL_CONNECTION_LOST', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'ERR_STREAM_DESTROYED', 'ENOTCONN'].includes(e.code)) return true;
+  if (typeof e.code === 'string' && /^(08|57P0)/.test(e.code)) return true; // PostgreSQL：连接异常 / 服务端终止会话
+  return /closed state|Connection terminated|not queryable|connection error|Connection lost|socket hang up/i.test(e.message || '');
+}
+// 请求尚未发出就被拒绝（连接已关闭）：重试不会造成重复执行
+const notSent = (e) => /closed state|not queryable/i.test((e && e.message) || '');
+// 只读语句：断线后重试是安全的
+const isReadOnlySql = (sql) => /^\s*(select|show|desc|describe|explain|with|pragma)\b/i.test(String(sql || '')) && !/;\s*\S/.test(String(sql).trim().replace(/;\s*$/, ''));
+// 取连接执行 fn；遇到断线错误时自动重连，并在安全时（只读 / 请求未发出）透明重试一次
+async function withConn(connId, fn, { readOnly = false } = {}) {
+  const w = await getConn(connId);
+  try { return await fn(w); }
+  catch (e) {
+    if (!isConnError(e) || !pools.has(connId)) throw e;
+    w.lost = true;
+    if (!readOnly && !notSent(e)) {
+      try { await getConn(connId); } catch (_) {}
+      throw new Error('数据库连接已断开（' + e.message + '）。已自动重新连接，但该语句可能未执行或已部分执行，请确认后重试');
+    }
+    return await fn(await getConn(connId));
+  }
 }
 async function closeWrap(w) { try { await w.driver.end(w.raw); } catch (_) {} }
 
@@ -50,7 +88,8 @@ function encryptPassword(plain) {
 // 从存储记录中取出明文密码
 function decryptPassword(rec) {
   if (rec && rec.pwEncrypted && rec.passwordEnc) {
-    try { return safeStorage.decryptString(Buffer.from(rec.passwordEnc, 'base64')); } catch (_) { return ''; }
+    try { return safeStorage.decryptString(Buffer.from(rec.passwordEnc, 'base64')); }
+    catch (_) { throw new Error('已保存的密码无法解密（可能更换了系统账户或电脑），请编辑连接重新输入密码'); }
   }
   return (rec && rec.password) || '';
 }
@@ -73,6 +112,8 @@ function sqlEscape(v) {
   if (Buffer.isBuffer(v)) return '0x' + v.toString('hex');
   if (typeof v === 'number') return String(v);
   if (typeof v === 'boolean') return v ? '1' : '0';
+  if (typeof v === 'bigint') return v.toString();
+  if (typeof v === 'object') v = JSON.stringify(v); // mysql2 会把 JSON 列解析成对象，直接 String() 会变成 [object Object]
   return "'" + String(v)
     .replace(/\\/g, '\\\\').replace(/'/g, "\\'")
     .replace(/\n/g, '\\n').replace(/\r/g, '\\r')
@@ -107,9 +148,25 @@ function createWindow() {
 if (process.env.MYSQL_SMOKE !== '1') {
   app.whenReady().then(() => {
     createWindow();
+    // 系统休眠唤醒后，旧的 TCP 连接大多已失效：全部标记为断开，下次使用时自动重连
+    powerMonitor.on('resume', () => { for (const w of pools.values()) if (w.driver.ping) w.lost = true; });
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   });
 }
+
+// 心跳保活：每 60 秒 ping 一次，避免空闲超时（如 MySQL wait_timeout）断开；ping 失败则标记断开，下次使用时自动重连
+const HEARTBEAT_MS = 60 * 1000;
+const heartbeat = setInterval(() => {
+  for (const w of pools.values()) {
+    if (!w.driver.ping || w.lost || w.pinging) continue;
+    w.pinging = true;
+    const raw = w.raw;
+    Promise.race([w.driver.ping(raw), new Promise((_, rej) => setTimeout(() => rej(new Error('ping timeout')), 15000))])
+      .catch(() => { if (w.raw === raw) w.lost = true; })
+      .finally(() => { w.pinging = false; });
+  }
+}, HEARTBEAT_MS);
+if (heartbeat.unref) heartbeat.unref();
 
 app.on('window-all-closed', async () => {
   for (const w of pools.values()) { await closeWrap(w); }
@@ -130,8 +187,9 @@ ipcMain.handle('conn:save', (_e, cfg) => {
     if (cfg.password) {
       Object.assign(record, encryptPassword(cfg.password)); // 用户输入了新密码 → 重新加密
     } else {
-      // 留空 → 保留原密码
+      // 留空 → 保留原密码；旧版明文密码顺便迁移为加密存储
       record.pwEncrypted = prev.pwEncrypted; record.passwordEnc = prev.passwordEnc; record.password = prev.password;
+      if (!prev.pwEncrypted && prev.password && encEnabled()) Object.assign(record, encryptPassword(prev.password));
     }
     if (record.pwEncrypted) delete record.password;
     if (idx >= 0) list[idx] = record; else list.push(record);
@@ -147,9 +205,21 @@ ipcMain.handle('conn:save', (_e, cfg) => {
 });
 
 ipcMain.handle('conn:delete', async (_e, id) => {
-  saveConnections(loadConnections().filter((c) => c.id !== id));
-  if (pools.has(id)) { await closeWrap(pools.get(id)); pools.delete(id); }
-  return true;
+  try {
+    const list = loadConnections();
+    const target = list.find((c) => c.id === id);
+    if (!target) return { ok: false, error: '连接不存在' };
+    // 删除连接配置前在主进程确认
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', buttons: ['取消', '删除'], defaultId: 0, cancelId: 0,
+      title: '删除连接', message: `确定要删除连接「${target.name || target.host}」吗？`,
+      detail: '仅删除本地保存的连接配置（含已保存的密码），不会影响数据库本身。',
+    });
+    if (response !== 1) return { ok: false, canceled: true };
+    saveConnections(list.filter((c) => c.id !== id));
+    if (pools.has(id)) { await closeWrap(pools.get(id)); pools.delete(id); }
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
 });
 
 // ====================== 连接控制 ======================
@@ -160,7 +230,9 @@ ipcMain.handle('db:connect', async (_e, arg) => {
     const driver = createDriver(type);
     if (pools.has(cfg.id)) { await closeWrap(pools.get(cfg.id)); pools.delete(cfg.id); }
     const raw = await driver.connect(cfg);
-    pools.set(cfg.id, { type, raw, driver });
+    const w = { type, raw, driver };
+    pools.set(cfg.id, w);
+    watchLost(w);
     let version = '';
     try { version = await driver.version(raw); } catch (_) {}
     return { ok: true, version, type, caps: driver.caps };
@@ -197,22 +269,22 @@ ipcMain.handle('db:status', (_e, connId) => ({ connected: pools.has(connId) }));
 
 // ====================== 元数据 ======================
 ipcMain.handle('db:databases', async (_e, connId) => {
-  try { const w = await getConn(connId); return { ok: true, data: await w.driver.databases(w.raw) }; }
+  try { return { ok: true, data: await withConn(connId, (w) => w.driver.databases(w.raw), { readOnly: true }) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 
 ipcMain.handle('db:tables', async (_e, { connId, database }) => {
-  try { const w = await getConn(connId); return { ok: true, data: await w.driver.tables(w.raw, database) }; }
+  try { return { ok: true, data: await withConn(connId, (w) => w.driver.tables(w.raw, database), { readOnly: true }) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 
 ipcMain.handle('db:columns', async (_e, { connId, database, table }) => {
-  try { const w = await getConn(connId); return { ok: true, data: await w.driver.columns(w.raw, database, table) }; }
+  try { return { ok: true, data: await withConn(connId, (w) => w.driver.columns(w.raw, database, table), { readOnly: true }) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 
 ipcMain.handle('db:indexes', async (_e, { connId, database, table }) => {
-  try { const w = await getConn(connId); return { ok: true, data: await w.driver.indexesRaw(w.raw, database, table) }; }
+  try { return { ok: true, data: await withConn(connId, (w) => w.driver.indexesRaw(w.raw, database, table), { readOnly: true }) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 
@@ -220,9 +292,10 @@ ipcMain.handle('db:indexes', async (_e, { connId, database, table }) => {
 ipcMain.handle('db:query', async (_e, { connId, database, sql }) => {
   const start = Date.now();
   try {
-    const w = await getConn(connId);
-    if (database) { try { await w.driver.useDatabase(w.raw, database); } catch (_) {} }
-    const r = await w.driver.query(w.raw, sql);
+    const r = await withConn(connId, async (w) => {
+      if (database) { try { await w.driver.useDatabase(w.raw, database); } catch (e) { if (isConnError(e)) throw e; } }
+      return w.driver.query(w.raw, sql);
+    }, { readOnly: isReadOnlySql(sql) });
     const elapsed = Date.now() - start;
     if (r.kind === 'select') return { ok: true, type: 'select', columns: r.columns, rows: r.rows, rowCount: r.rows.length, elapsed };
     return { ok: true, type: 'modify', affectedRows: r.affectedRows, insertId: r.insertId, elapsed };
@@ -234,14 +307,13 @@ ipcMain.handle('db:query', async (_e, { connId, database, sql }) => {
 ipcMain.handle('db:browse', async (_e, { connId, database, table, limit = 200, offset = 0, orderBy, orderDir, where }) => {
   const start = Date.now();
   try {
-    const w = await getConn(connId);
-    const r = await w.driver.browse(w.raw, { db: database, table, limit, offset, orderBy, orderDir, where });
+    const r = await withConn(connId, (w) => w.driver.browse(w.raw, { db: database, table, limit, offset, orderBy, orderDir, where }), { readOnly: true });
     return { ok: true, columns: r.columns, rows: r.rows, total: r.total, limit: Number(limit), offset: Number(offset), elapsed: Date.now() - start };
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
 ipcMain.handle('db:ddl', async (_e, { connId, database, table }) => {
-  try { const w = await getConn(connId); return { ok: true, ddl: await w.driver.ddl(w.raw, database, table) }; }
+  try { return { ok: true, ddl: await withConn(connId, (w) => w.driver.ddl(w.raw, database, table), { readOnly: true }) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 
@@ -252,7 +324,15 @@ function buildColumnDef(def) {
   let s = ident(def.name) + ' ' + def.type;
   s += def.nullable ? ' NULL' : ' NOT NULL';
   if (def.defaultProvided) {
-    s += ' DEFAULT ' + (def.defaultRaw ? def.defaultValue : sqlEscape(def.defaultValue));
+    // CURRENT_TIMESTAMP / NULL 等表达式不能加引号，否则 DATETIME 列会报错
+    const isExpr = def.defaultRaw || /^(current_timestamp|localtimestamp|current_date|current_time)\s*(\(\s*\d*\s*\))?$|^now\s*\(\s*\d*\s*\)$|^null$/i.test(String(def.defaultValue).trim());
+    s += ' DEFAULT ' + (isExpr ? def.defaultValue : sqlEscape(def.defaultValue));
+  }
+  if (def.extra) {
+    // CHANGE 会整体重定义列：保留原有的 AUTO_INCREMENT / ON UPDATE，避免编辑字段时被悄悄去掉
+    if (/auto_increment/i.test(def.extra)) s += ' AUTO_INCREMENT';
+    const m = /on update (current_timestamp(\(\d*\))?)/i.exec(def.extra);
+    if (m) s += ' ON UPDATE ' + m[1];
   }
   if (def.comment) s += ' COMMENT ' + sqlEscape(def.comment);
   return s;
@@ -268,9 +348,12 @@ ipcMain.handle('db:columnOp', async (_e, { connId, database, table, op, def }) =
       let pos = '';
       if (def.first) pos = ' FIRST';
       else if (def.after) pos = ' AFTER ' + ident(def.after);
-      sql = `ALTER TABLE ${tbl} ADD COLUMN ${buildColumnDef(def)}${pos}`;
+      sql = `ALTER TABLE ${tbl} ADD COLUMN ${buildColumnDef({ ...def, extra: '' })}${pos}`;
     } else if (op === 'modify') {
-      sql = `ALTER TABLE ${tbl} CHANGE ${ident(def.oldName || def.name)} ${buildColumnDef(def)}`;
+      const oldName = def.oldName || def.name;
+      const [cur] = await conn.query(
+        'SELECT EXTRA extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?', [database, table, oldName]);
+      sql = `ALTER TABLE ${tbl} CHANGE ${ident(oldName)} ${buildColumnDef({ ...def, extra: cur[0] ? cur[0].extra : '' })}`;
     } else if (op === 'drop') {
       const { response } = await dialog.showMessageBox(mainWindow, {
         type: 'warning', buttons: ['取消', '删除'], defaultId: 0, cancelId: 0,
@@ -366,7 +449,7 @@ ipcMain.handle('db:fkOp', async (_e, { connId, database, table, op, def }) => {
 
 // 整库结构快照（用于对比）
 ipcMain.handle('db:schemaSnapshot', async (_e, { connId, database }) => {
-  try { const w = await getConn(connId); return { ok: true, tables: await w.driver.schemaSnapshot(w.raw, database) }; }
+  try { return { ok: true, tables: await withConn(connId, (w) => w.driver.schemaSnapshot(w.raw, database), { readOnly: true }) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 
@@ -383,8 +466,8 @@ ipcMain.handle('db:dangerOp', async (_e, { connId, database, table, op }) => {
     });
     if (response !== 1) return { ok: false, canceled: true };
     const q = w.driver.q;
-    const sql = op === 'truncate' ? `TRUNCATE TABLE ${q(database)}.${q(table)}` : `DROP TABLE ${q(database)}.${q(table)}`;
-    await w.driver.exec(w.raw, sql);
+    if (op === 'truncate') await w.driver.truncate(w.raw, database, table); // SQLite 无 TRUNCATE，由驱动各自实现
+    else await w.driver.exec(w.raw, `DROP TABLE ${q(database)}.${q(table)}`);
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message }; }
 });
@@ -392,7 +475,7 @@ ipcMain.handle('db:dangerOp', async (_e, { connId, database, table, op }) => {
 // ====================== 数据编辑 ======================
 // 全库列信息（用于自动补全）
 ipcMain.handle('db:dbColumns', async (_e, { connId, database }) => {
-  try { const w = await getConn(connId); return { ok: true, data: await w.driver.dbColumns(w.raw, database) }; }
+  try { return { ok: true, data: await withConn(connId, (w) => w.driver.dbColumns(w.raw, database), { readOnly: true }) }; }
   catch (e) { return { ok: false, error: e.message }; }
 });
 
@@ -444,17 +527,20 @@ ipcMain.handle('db:dump', async (_e, { connId, database, tables, structure = tru
         `SELECT TABLE_NAME n FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME`, [database]);
       list = tr.map((r) => r.n);
     }
+    const [vr] = await conn.query(`SELECT TABLE_NAME n FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'VIEW'`, [database]);
+    const views = new Set(vr.map((r) => r.n));
     let out = `-- MySQL dump · 由 MySQL客户端 导出\n-- 数据库: ${database}\n-- 导出时间: ${new Date().toLocaleString()}\n`;
     out += `-- 表数量: ${list.length}\n\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n\n`;
 
     for (const table of list) {
       out += `-- ----------------------------\n-- 表结构 / 数据: ${table}\n-- ----------------------------\n`;
-      if (drop) out += `DROP TABLE IF EXISTS ${ident(table)};\n`;
+      const isView = views.has(table);
+      if (drop) out += `DROP ${isView ? 'VIEW' : 'TABLE'} IF EXISTS ${ident(table)};\n`;
       if (structure) {
         const [cr] = await conn.query(`SHOW CREATE TABLE ${ident(database)}.${ident(table)}`);
         out += (cr[0]['Create Table'] || cr[0]['Create View']) + ';\n\n';
       }
-      if (data) {
+      if (data && !isView) { // 视图没有自己的数据，不能 INSERT
         const [rows, fields] = await conn.query(`SELECT * FROM ${ident(database)}.${ident(table)}`);
         if (rows.length) {
           const cols = fields.map((f) => f.name);
@@ -483,6 +569,7 @@ ipcMain.handle('db:dump', async (_e, { connId, database, tables, structure = tru
 
 // ====================== 数据导入 ======================
 function parseCSV(text) {
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // 去掉 UTF-8 BOM（Excel 导出的 CSV 常带），否则首列名对不上
   const rows = []; let field = '', row = [], inQ = false;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
@@ -605,3 +692,46 @@ ipcMain.handle('history:add', (_e, entry) => {
 });
 
 ipcMain.handle('history:clear', () => { writeJson(HISTORY_FILE, []); return []; });
+
+// ====================== MCP 服务（供 Claude 等 AI 助手使用） ======================
+const { createMcpService, bridgePath } = require('./mcp');
+const mcp = createMcpService({
+  configFile: path.join(app.getPath('userData'), 'mcp.json'),
+  loadConnections,
+  withStoredPassword,
+  createDriver,
+  // 可写连接执行修改语句前，在主进程弹原生确认框
+  async confirmWrite({ conn, database, sql }) {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    if (win) { if (win.isMinimized()) win.restore(); win.flashFrame(true); }
+    const text = sql.length > 1500 ? sql.slice(0, 1500) + '\n…' : sql;
+    const opts = {
+      type: 'warning', buttons: ['拒绝', '执行'], defaultId: 0, cancelId: 0, noLink: true,
+      title: 'MCP 写操作确认', message: 'AI 助手请求通过 MCP 执行修改语句',
+      detail: `连接：${conn.name || conn.id}${database ? '\n数据库：' + database : ''}\n\n${text}`,
+    };
+    const { response } = win ? await dialog.showMessageBox(win, opts) : await dialog.showMessageBox(opts);
+    if (win) win.flashFrame(false);
+    return response === 1;
+  },
+  onChange() { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('mcp:changed'); },
+});
+if (process.env.MYSQL_SMOKE !== '1') app.whenReady().then(() => mcp.init());
+app.on('before-quit', () => { mcp.stop(); });
+
+function mcpInfo() {
+  return {
+    ok: true,
+    config: mcp.getConfig(),
+    status: mcp.getStatus(),
+    connections: loadConnections().map((c) => ({ id: c.id, name: c.name || '', type: c.type || 'mysql', group: c.group || '' })),
+    // stdio 桥接：用本程序（以 Node 模式）运行 mcp-bridge.js
+    bridge: { command: process.execPath, script: bridgePath(app.getAppPath()) },
+  };
+}
+ipcMain.handle('mcp:get', () => mcpInfo());
+ipcMain.handle('mcp:set', async (_e, patch) => {
+  try { await mcp.setConfig(patch); return mcpInfo(); }
+  catch (e) { return { ok: false, error: e.message }; }
+});
+ipcMain.handle('mcp:log', () => mcp.getLog());
