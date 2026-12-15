@@ -201,6 +201,7 @@ ipcMain.handle('conn:save', (_e, cfg) => {
   }
   delete record.hasPassword; // 渲染层附带的只读字段，不入库
   saveConnections(list);
+  if (cfg.id) mcp.forgetConn(cfg.id).catch(() => {}); // 连接配置变了：MCP 自有连接按新配置重连
   return sanitize(record);
 });
 
@@ -218,6 +219,7 @@ ipcMain.handle('conn:delete', async (_e, id) => {
     if (response !== 1) return { ok: false, canceled: true };
     saveConnections(list.filter((c) => c.id !== id));
     if (pools.has(id)) { await closeWrap(pools.get(id)); pools.delete(id); }
+    await mcp.forgetConn(id, { remove: true }).catch(() => {});
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message }; }
 });

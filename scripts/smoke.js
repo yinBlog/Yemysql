@@ -385,12 +385,24 @@ app.whenReady().then(async () => {
     const persisted = (await d.query(raw, 'SELECT COUNT(*) n FROM t')).rows[0].n;
     await d.truncate(raw, 'main', 't');
     const truncated = (await d.query(raw, 'SELECT COUNT(*) n FROM t')).rows[0].n;
+    // 编辑器里手动开事务：事务中的写入不能触发导出报错，COMMIT 后才落盘
+    await d.query(raw, 'BEGIN'); await d.query(raw, "INSERT INTO t (nm) VALUES ('tx')");
+    const midTxnAlive = d.alive(raw);
+    await d.query(raw, 'COMMIT');
+    const other = await d.connect({ database: file });
+    const txnPersisted = (await d.query(other, 'SELECT COUNT(*) n FROM t')).rows[0].n === 1;
+    // 文件被其他副本（如 MCP 服务）改写后，本副本应判为失效，以便重新载入而不是用旧数据覆盖
+    const aliveBefore = d.alive(raw);
+    await new Promise((r) => setTimeout(r, 20));
+    await d.query(other, "INSERT INTO t (nm) VALUES ('ext')"); await d.end(other);
+    const staleDetected = !d.alive(raw);
     await d.end(raw); try { fs.unlinkSync(file); } catch (_) {}
     if (result) result.sqliteDriver = {
       emptySelectCols: emptySelect.kind === 'select' && emptySelect.columns.length === 2,
       emptyBrowseCols: emptyBrowse.columns.length === 2,
       multiSelect: multi.kind === 'select' && multi.rows.length === 1,
       persisted: persisted === 1, truncated: truncated === 0,
+      txn: midTxnAlive && txnPersisted, staleDetected: aliveBefore && staleDetected,
     };
   } catch (e) { errors.push('[sqliteDriver] ' + e.message); }
 
@@ -461,6 +473,9 @@ async function mcpSmoke() {
     p.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
     setTimeout(() => { p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n'); p.stdin.end(); }, 200);
   });
+  // 连接被删除：MCP 权限一并清除
+  await svc.forgetConn('c1', { remove: true });
+  const forgot = !('c1' in svc.getConfig().perms);
   await svc.stop();
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
 
@@ -478,6 +493,7 @@ async function mcpSmoke() {
     writeDenied: denied.err,
     writeOk: ins.affectedRows === 1 && after.rows[0].n === 4 && confirmCalls === 2,
     log: svc.getLog().length > 0,
+    forgot,
     bridge,
   };
 }

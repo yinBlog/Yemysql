@@ -39,7 +39,7 @@ Standard Electron three-process split under `src/`:
 
 The exception: MySQL-specific DDL and dump code in `main.js` (column/index/FK ops, `db:dump`) uses the module-level `ident()` (backtick quoting) directly rather than the driver's `q`, because those paths are guarded by caps and only ever run for MySQL/MariaDB.
 
-**SQLite specifics:** sql.js loads the whole DB into memory (`raw = { db, file }`). Write operations must call `persist(raw)` to write the in-memory image back to the file. There is one logical database (`main`); `needsFile: true` drives the file-picker UI instead of host/port fields.
+**SQLite specifics:** sql.js loads the whole DB into memory (`raw = { db, file }`). Write operations must call `persist(raw)` to write the in-memory image back to the file. `persist` is skipped while a transaction is open (sql.js can't export mid-transaction; COMMIT persists). `alive(raw)` returns false when the file's mtime/size no longer matches the last load/persist (e.g. the MCP service wrote to it), so `getConn` reloads instead of overwriting those changes. There is one logical database (`main`); `needsFile: true` drives the file-picker UI instead of host/port fields.
 
 **PostgreSQL specifics:** one connection = one database; the tree's "database" level maps to **schemas** within that database (`useDatabase` sets `search_path`).
 

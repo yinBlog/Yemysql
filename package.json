@@ -1,7 +1,7 @@
 {
   "name": "mysql-client",
   "version": "1.0.0",
-  "description": "一个基于 Electron 的 MySQL 连接管理与查询工具",
+  "description": "基于 Electron 的数据库连接管理与查询工具，支持 MySQL / MariaDB / PostgreSQL / SQLite，内置 MCP 服务",
   "main": "src/main/main.js",
   "author": "yinhuan",
   "license": "MIT",

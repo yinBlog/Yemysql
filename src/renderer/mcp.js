@@ -104,7 +104,7 @@ function bindMcpEvents() {
   $('#btn-mcp').onclick = openMcpModal;
   $('#btn-mcp-close').onclick = closeMcpModal;
   $('#mcp-modal').addEventListener('click', (e) => { if (e.target.id === 'mcp-modal') closeMcpModal(); });
-  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeMcpModal(); });
+  // Esc 由 renderer.js 的 handleEscape 统一处理（一次只关最上层）
 
   $('#mcp-enabled').onchange = (e) => mcpApply({ enabled: e.target.checked }, e.target.checked ? 'MCP 服务已启动' : 'MCP 服务已停止');
   $('#btn-mcp-port').onclick = () => mcpApply({ port: $('#mcp-port').value }, '端口已更新，已接入的 AI 客户端需更新配置');

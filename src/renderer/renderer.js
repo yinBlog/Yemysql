@@ -501,7 +501,7 @@ function activateConnection(c) {
   const typeLabel = DB_TYPE_LABEL[ts.dbType || c.type || 'mysql'] || 'DB';
   $('#sb-conn').textContent = `${c.name || c.host}  ·  ${connAddr(c)}`;
   $('#sb-version').textContent = (ts.version ? `${typeLabel} · ${String(ts.version).slice(0, 40)}` : typeLabel);
-  fillDbSelects(c.id);
+  return fillDbSelects(c.id); // 返回 Promise：需要立刻选库的调用方可等待库列表填好
 }
 async function fillDbSelects(connId) {
   const res = await window.api.databases(connId);
@@ -523,7 +523,7 @@ async function fillDbSelects(connId) {
 async function openTable(connId, db, table) {
   const c = state.connections.find((x) => x.id === connId);
   if (!c) return;
-  if (state.activeConn !== connId) { if (!(await ensureConnected(c))) return; activateConnection(c); }
+  if (state.activeConn !== connId) { if (!(await ensureConnected(c))) return; await activateConnection(c); }
   state.active = { conn: connId, db, table };
   switchTab('data');
   $('#data-db-select').value = db; await onDataDbChange();
@@ -560,7 +560,7 @@ function connMenu(e, c) {
           if (state.activeConn === c.id) resetWorkspace();
           renderTree(); toast('已断开：' + (c.name || c.host));
         }
-        else { await ensureConnected(c); activateConnection(c); renderTree(); }
+        else { if (await ensureConnected(c)) activateConnection(c); renderTree(); } // 连接失败时不切换工作区
       } },
     { label: '刷新', action: async () => { ts.dbsLoaded = false; ts.dbs = new Map(); if (ts.connected && ts.expanded) { const r = await window.api.databases(c.id); if (r.ok) { ts.dbs = new Map(r.data.map((d) => [d, { expanded: false, tables: null }])); ts.dbsLoaded = true; } } renderTree(); } },
     { sep: true },
@@ -600,7 +600,8 @@ function tableMenu(e, connId, db, table) {
     { label: '复制表名', action: async () => { await window.api.copy(table); toast('已复制表名', 'ok'); } },
     { label: 'SELECT 到查询', action: async () => {
         const c = state.connections.find((x) => x.id === connId);
-        if (state.activeConn !== connId) { if (!(await ensureConnected(c))) return; activateConnection(c); }
+        // 切换连接时等库下拉框填好，否则选不中库，查询会在无库 / 上一个连接的库下执行
+        if (state.activeConn !== connId) { if (!(await ensureConnected(c))) return; await activateConnection(c); }
         openInEditor(`SELECT * FROM ${qbQuote(connId, table)} LIMIT 100;`, { db, run: true });
       } },
     { label: '生成 SELECT 模板（列全字段）', action: () => genTemplate(connId, db, table, 'select') },
@@ -1202,7 +1203,7 @@ function buildRowTemplate(kind, table, cols, connId) {
 async function genTemplate(connId, db, table, kind) {
   const c = state.connections.find((x) => x.id === connId);
   if (!c) return;
-  if (state.activeConn !== connId) { if (!(await ensureConnected(c))) return; activateConnection(c); }
+  if (state.activeConn !== connId) { if (!(await ensureConnected(c))) return; await activateConnection(c); }
   const res = await window.api.columns(connId, db, table);
   if (!res.ok) { toast(res.error, 'err'); return; }
   if (!res.data.length) { toast('该表没有字段', 'err'); return; }
