@@ -27,9 +27,21 @@ const saveConnections = (list) => writeJson(STORE_FILE, list);
 // ---------- 活动连接 ----------
 const pools = new Map(); // connId -> { type, raw, driver }
 
+// 监听连接意外断开：标记为 lost，下次使用时自动重连
+function watchLost(w) {
+  const raw = w.raw;
+  try { w.driver.onLost(raw, () => { if (w.raw === raw) w.lost = true; }); } catch (_) {}
+}
 async function getConn(connId) {
   const w = pools.get(connId);
   if (!w) throw new Error('未连接或连接已断开，请重新连接');
+  if (w.lost || !w.driver.alive(w.raw)) {
+    // 断线自动重连（服务器重启、空闲超时等）
+    await closeWrap(w);
+    const raw = await w.driver.connect(withStoredPassword(connId));
+    w.raw = raw; w.lost = false;
+    watchLost(w);
+  }
   return w;
 }
 async function closeWrap(w) { try { await w.driver.end(w.raw); } catch (_) {} }
@@ -50,7 +62,8 @@ function encryptPassword(plain) {
 // 从存储记录中取出明文密码
 function decryptPassword(rec) {
   if (rec && rec.pwEncrypted && rec.passwordEnc) {
-    try { return safeStorage.decryptString(Buffer.from(rec.passwordEnc, 'base64')); } catch (_) { return ''; }
+    try { return safeStorage.decryptString(Buffer.from(rec.passwordEnc, 'base64')); }
+    catch (_) { throw new Error('已保存的密码无法解密（可能更换了系统账户或电脑），请编辑连接重新输入密码'); }
   }
   return (rec && rec.password) || '';
 }
@@ -73,6 +86,8 @@ function sqlEscape(v) {
   if (Buffer.isBuffer(v)) return '0x' + v.toString('hex');
   if (typeof v === 'number') return String(v);
   if (typeof v === 'boolean') return v ? '1' : '0';
+  if (typeof v === 'bigint') return v.toString();
+  if (typeof v === 'object') v = JSON.stringify(v); // mysql2 会把 JSON 列解析成对象，直接 String() 会变成 [object Object]
   return "'" + String(v)
     .replace(/\\/g, '\\\\').replace(/'/g, "\\'")
     .replace(/\n/g, '\\n').replace(/\r/g, '\\r')
@@ -130,8 +145,9 @@ ipcMain.handle('conn:save', (_e, cfg) => {
     if (cfg.password) {
       Object.assign(record, encryptPassword(cfg.password)); // 用户输入了新密码 → 重新加密
     } else {
-      // 留空 → 保留原密码
+      // 留空 → 保留原密码；旧版明文密码顺便迁移为加密存储
       record.pwEncrypted = prev.pwEncrypted; record.passwordEnc = prev.passwordEnc; record.password = prev.password;
+      if (!prev.pwEncrypted && prev.password && encEnabled()) Object.assign(record, encryptPassword(prev.password));
     }
     if (record.pwEncrypted) delete record.password;
     if (idx >= 0) list[idx] = record; else list.push(record);
@@ -160,7 +176,9 @@ ipcMain.handle('db:connect', async (_e, arg) => {
     const driver = createDriver(type);
     if (pools.has(cfg.id)) { await closeWrap(pools.get(cfg.id)); pools.delete(cfg.id); }
     const raw = await driver.connect(cfg);
-    pools.set(cfg.id, { type, raw, driver });
+    const w = { type, raw, driver };
+    pools.set(cfg.id, w);
+    watchLost(w);
     let version = '';
     try { version = await driver.version(raw); } catch (_) {}
     return { ok: true, version, type, caps: driver.caps };
@@ -252,7 +270,15 @@ function buildColumnDef(def) {
   let s = ident(def.name) + ' ' + def.type;
   s += def.nullable ? ' NULL' : ' NOT NULL';
   if (def.defaultProvided) {
-    s += ' DEFAULT ' + (def.defaultRaw ? def.defaultValue : sqlEscape(def.defaultValue));
+    // CURRENT_TIMESTAMP / NULL 等表达式不能加引号，否则 DATETIME 列会报错
+    const isExpr = def.defaultRaw || /^(current_timestamp|localtimestamp|current_date|current_time)\s*(\(\s*\d*\s*\))?$|^now\s*\(\s*\d*\s*\)$|^null$/i.test(String(def.defaultValue).trim());
+    s += ' DEFAULT ' + (isExpr ? def.defaultValue : sqlEscape(def.defaultValue));
+  }
+  if (def.extra) {
+    // CHANGE 会整体重定义列：保留原有的 AUTO_INCREMENT / ON UPDATE，避免编辑字段时被悄悄去掉
+    if (/auto_increment/i.test(def.extra)) s += ' AUTO_INCREMENT';
+    const m = /on update (current_timestamp(\(\d*\))?)/i.exec(def.extra);
+    if (m) s += ' ON UPDATE ' + m[1];
   }
   if (def.comment) s += ' COMMENT ' + sqlEscape(def.comment);
   return s;
@@ -268,9 +294,12 @@ ipcMain.handle('db:columnOp', async (_e, { connId, database, table, op, def }) =
       let pos = '';
       if (def.first) pos = ' FIRST';
       else if (def.after) pos = ' AFTER ' + ident(def.after);
-      sql = `ALTER TABLE ${tbl} ADD COLUMN ${buildColumnDef(def)}${pos}`;
+      sql = `ALTER TABLE ${tbl} ADD COLUMN ${buildColumnDef({ ...def, extra: '' })}${pos}`;
     } else if (op === 'modify') {
-      sql = `ALTER TABLE ${tbl} CHANGE ${ident(def.oldName || def.name)} ${buildColumnDef(def)}`;
+      const oldName = def.oldName || def.name;
+      const [cur] = await conn.query(
+        'SELECT EXTRA extra FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?', [database, table, oldName]);
+      sql = `ALTER TABLE ${tbl} CHANGE ${ident(oldName)} ${buildColumnDef({ ...def, extra: cur[0] ? cur[0].extra : '' })}`;
     } else if (op === 'drop') {
       const { response } = await dialog.showMessageBox(mainWindow, {
         type: 'warning', buttons: ['取消', '删除'], defaultId: 0, cancelId: 0,
@@ -383,8 +412,8 @@ ipcMain.handle('db:dangerOp', async (_e, { connId, database, table, op }) => {
     });
     if (response !== 1) return { ok: false, canceled: true };
     const q = w.driver.q;
-    const sql = op === 'truncate' ? `TRUNCATE TABLE ${q(database)}.${q(table)}` : `DROP TABLE ${q(database)}.${q(table)}`;
-    await w.driver.exec(w.raw, sql);
+    if (op === 'truncate') await w.driver.truncate(w.raw, database, table); // SQLite 无 TRUNCATE，由驱动各自实现
+    else await w.driver.exec(w.raw, `DROP TABLE ${q(database)}.${q(table)}`);
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message }; }
 });
@@ -444,17 +473,20 @@ ipcMain.handle('db:dump', async (_e, { connId, database, tables, structure = tru
         `SELECT TABLE_NAME n FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME`, [database]);
       list = tr.map((r) => r.n);
     }
+    const [vr] = await conn.query(`SELECT TABLE_NAME n FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'VIEW'`, [database]);
+    const views = new Set(vr.map((r) => r.n));
     let out = `-- MySQL dump · 由 MySQL客户端 导出\n-- 数据库: ${database}\n-- 导出时间: ${new Date().toLocaleString()}\n`;
     out += `-- 表数量: ${list.length}\n\nSET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n\n`;
 
     for (const table of list) {
       out += `-- ----------------------------\n-- 表结构 / 数据: ${table}\n-- ----------------------------\n`;
-      if (drop) out += `DROP TABLE IF EXISTS ${ident(table)};\n`;
+      const isView = views.has(table);
+      if (drop) out += `DROP ${isView ? 'VIEW' : 'TABLE'} IF EXISTS ${ident(table)};\n`;
       if (structure) {
         const [cr] = await conn.query(`SHOW CREATE TABLE ${ident(database)}.${ident(table)}`);
         out += (cr[0]['Create Table'] || cr[0]['Create View']) + ';\n\n';
       }
-      if (data) {
+      if (data && !isView) { // 视图没有自己的数据，不能 INSERT
         const [rows, fields] = await conn.query(`SELECT * FROM ${ident(database)}.${ident(table)}`);
         if (rows.length) {
           const cols = fields.map((f) => f.name);
@@ -483,6 +515,7 @@ ipcMain.handle('db:dump', async (_e, { connId, database, tables, structure = tru
 
 // ====================== 数据导入 ======================
 function parseCSV(text) {
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // 去掉 UTF-8 BOM（Excel 导出的 CSV 常带），否则首列名对不上
   const rows = []; let field = '', row = [], inQ = false;
   for (let i = 0; i < text.length; i++) {
     const c = text[i];

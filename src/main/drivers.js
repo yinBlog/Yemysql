@@ -23,11 +23,16 @@ function mysqlDriver(type) {
         host: cfg.host || '127.0.0.1', port: Number(cfg.port) || 3306,
         user: cfg.user || 'root', password: cfg.password || '', database: cfg.database || undefined,
         multipleStatements: true, dateStrings: true, connectTimeout: 10000,
+        // JSON 列按原始字符串返回：否则 mysql2 解析成对象，表格里显示成 [object Object]，编辑/导出也会出错
+        jsonStrings: true,
       };
       if (cfg.ssl) c.ssl = { rejectUnauthorized: false };
       return await mysql.createConnection(c);
     },
     async end(c) { await c.end(); },
+    // 连接意外断开（服务器重启 / wait_timeout 等）：注册监听，避免未处理的 'error' 事件导致主进程崩溃
+    onLost(c, cb) { c.on('error', cb); c.on('end', cb); },
+    alive(c) { const core = c.connection; return !(core && (core._fatalError || core._closing)); },
     async version(c) { const [r] = await c.query('SELECT VERSION() v'); return r[0].v; },
     async useDatabase(c, db) { await c.query('USE ' + q(db)); },
     async databases(c) { const [r] = await c.query('SHOW DATABASES'); return r.map((x) => Object.values(x)[0]); },
@@ -46,7 +51,13 @@ function mysqlDriver(type) {
     },
     async indexesRaw(c, db, table) { const [r] = await c.query(`SHOW INDEX FROM ${q(db)}.${q(table)}`); return r; },
     async query(c, sql) {
-      const [res, fields] = await c.query(sql);
+      let [res, fields] = await c.query(sql);
+      // multipleStatements 下多条语句返回「结果集数组」，fields 为与之对应的二维数组：取最后一个结果
+      if (Array.isArray(fields) && fields.length && (Array.isArray(fields[0]) || fields[0] === undefined)) {
+        let k = res.length - 1;
+        for (let i = res.length - 1; i >= 0; i--) { if (Array.isArray(fields[i])) { k = i; break; } }
+        res = res[k]; fields = fields[k];
+      }
       if (Array.isArray(res) && fields) {
         if (res.length > 0 && typeof res[0] === 'object' && !('affectedRows' in res[0])) return { kind: 'select', columns: fields.map((f) => f.name), rows: res };
         if (res.length === 0) return { kind: 'select', columns: fields.map((f) => f.name), rows: [] };
@@ -95,6 +106,7 @@ function mysqlDriver(type) {
       return t;
     },
     async exec(c, sql) { await c.query(sql); },
+    async truncate(c, db, table) { await c.query(`TRUNCATE TABLE ${q(db)}.${q(table)}`); },
     async begin(c) { await c.beginTransaction(); },
     async commit(c) { await c.commit(); },
     async rollback(c) { await c.rollback(); },
@@ -128,6 +140,8 @@ function pgDriver() {
       return client;
     },
     async end(c) { await c.end(); },
+    onLost(c, cb) { c.on('error', cb); c.on('end', cb); },
+    alive(c) { return !c._ending && c._queryable !== false; },
     async version(c) { const r = await c.query('SELECT version() v'); return r.rows[0].v; },
     async useDatabase(c, db) { await c.query('SET search_path TO ' + q(db)); }, // pg：库内 schema
     async databases(c) {
@@ -149,7 +163,7 @@ function pgDriver() {
         const pk = await c.query(
           `SELECT a.attname FROM pg_index i
              JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-           WHERE i.indrelid = ($1 || '.' || $2)::regclass AND i.indisprimary`, [schema, table]);
+           WHERE i.indrelid = (quote_ident($1::text) || '.' || quote_ident($2::text))::regclass AND i.indisprimary`, [schema, table]);
         pkset = new Set(pk.rows.map((x) => x.attname));
       } catch (_) {}
       return r.rows.map((col) => ({ ...col, key: pkset.has(col.name) ? 'PRI' : '' }));
@@ -230,6 +244,7 @@ function pgDriver() {
       return t;
     },
     async exec(c, sql) { await c.query(sql); },
+    async truncate(c, schema, table) { await c.query(`TRUNCATE TABLE ${q(schema)}.${q(table)}`); },
     async begin(c) { await c.query('BEGIN'); },
     async commit(c) { await c.query('COMMIT'); },
     async rollback(c) { await c.query('ROLLBACK'); },
@@ -280,6 +295,8 @@ function sqliteDriver() {
       return { db, file };
     },
     async end(raw) { try { raw.db.close(); } catch (_) {} },
+    onLost() { /* 本地文件，无断线 */ },
+    alive() { return true; },
     async version() { const SQL = await ensureSqlJs(); const d = new SQL.Database(); const r = d.exec('SELECT sqlite_version()'); d.close(); return 'SQLite ' + (r[0] ? r[0].values[0][0] : ''); },
     async useDatabase() { /* 单库，无操作 */ },
     async databases() { return ['main']; },
@@ -305,11 +322,28 @@ function sqliteDriver() {
       return out;
     },
     async query(raw, sql) {
-      const rs = raw.db.exec(sql);
-      if (rs.length && rs[rs.length - 1].columns) { const last = rs[rs.length - 1]; return { kind: 'select', columns: last.columns, rows: toRows(last) }; }
-      const affected = raw.db.getRowsModified();
-      persist(raw);
-      return { kind: 'modify', affectedRows: affected };
+      // 逐条执行：0 行的 SELECT 也能拿到列名；多语句中只要有写操作（含 INSERT…; SELECT…）都要落盘
+      const totalChanges = () => raw.db.exec('SELECT total_changes()')[0].values[0][0];
+      const before = totalChanges();
+      let last = null, wrote = false;
+      try {
+        for (const stmt of raw.db.iterateStatements(sql)) {
+          try {
+            const columns = stmt.getColumnNames();
+            if (columns.length) {
+              const rows = [];
+              while (stmt.step()) { const v = stmt.get(); rows.push(Object.fromEntries(columns.map((c, i) => [c, v[i]]))); }
+              last = { kind: 'select', columns, rows };
+            } else {
+              stmt.step(); wrote = true;
+              last = { kind: 'modify', affectedRows: raw.db.getRowsModified() };
+            }
+          } finally { stmt.free(); }
+        }
+      } finally {
+        if (wrote || totalChanges() !== before) persist(raw);
+      }
+      return last || { kind: 'modify', affectedRows: 0 };
     },
     async browse(raw, { table, limit, offset, orderBy, orderDir, where }) {
       const tbl = q(table);
@@ -318,7 +352,7 @@ function sqliteDriver() {
       const rs = raw.db.exec(`SELECT * FROM ${tbl}${w}${o} LIMIT ${Number(limit)} OFFSET ${Number(offset)}`);
       const cnt = raw.db.exec(`SELECT COUNT(*) FROM ${tbl}${w}`);
       const total = cnt.length ? cnt[0].values[0][0] : 0;
-      if (!rs.length) return { columns: [], rows: [], total };
+      if (!rs.length) return { columns: (await this.columns(raw, 'main', table)).map((c) => c.name), rows: [], total }; // 空表也返回列名
       return { columns: rs[0].columns, rows: toRows(rs[0]), total };
     },
     async ddl(raw, db, table) {
@@ -333,7 +367,7 @@ function sqliteDriver() {
     async insert(raw, { table, values }) {
       const cols = Object.keys(values);
       const sql = `INSERT INTO ${q(table)} (${cols.map(q).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`;
-      raw.db.run(sql, cols.map((k) => values[k])); persist(raw); return { affectedRows: raw.db.getRowsModified() };
+      raw.db.run(sql, cols.map((k) => values[k])); const n = raw.db.getRowsModified(); persist(raw); return { affectedRows: n };
     },
     async del(raw, { table, wheres }) {
       let n = 0;
@@ -352,6 +386,7 @@ function sqliteDriver() {
       return out;
     },
     async exec(raw, sql) { raw.db.exec(sql); persist(raw); },
+    async truncate(raw, db, table) { raw.db.run(`DELETE FROM ${q(table)}`); persist(raw); }, // SQLite 无 TRUNCATE
     async begin(raw) { raw.db.exec('BEGIN'); },
     async commit(raw) { raw.db.exec('COMMIT'); persist(raw); },
     async rollback(raw) { raw.db.exec('ROLLBACK'); },
