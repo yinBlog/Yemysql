@@ -16,7 +16,7 @@ function mysqlDriver(type) {
   const q = qMysql;
   return {
     type, q,
-    caps: { alter: true, dump: true, fk: true, index: true, ddlNative: true },
+    caps: { alter: true, dump: true, fk: true, index: true, ddlNative: true, cancel: true, explain: 'EXPLAIN' },
     defaultPort: 3306,
     async connect(cfg) {
       const c = {
@@ -36,6 +36,13 @@ function mysqlDriver(type) {
     alive(c) { const core = c.connection; return !(core && (core._fatalError || core._closing)); },
     async ping(c) { await c.ping(); },
     async version(c) { const [r] = await c.query('SELECT VERSION() v'); return r[0].v; },
+    // 停止查询：另开一条连接对当前会话线程发 KILL QUERY（只中断语句，不断开连接）
+    async cancel(c, cfg) {
+      const id = Number(c.threadId);
+      if (!id) throw new Error('无法获取连接线程 ID');
+      const k = await this.connect(cfg);
+      try { await k.query('KILL QUERY ' + id); } finally { try { await k.end(); } catch (_) {} }
+    },
     async useDatabase(c, db) { await c.query('USE ' + q(db)); },
     async databases(c) { const [r] = await c.query('SHOW DATABASES'); return r.map((x) => Object.values(x)[0]); },
     async tables(c, db) {
@@ -130,7 +137,7 @@ function pgDriver() {
   const q = qPg;
   return {
     type: 'postgres', q,
-    caps: { alter: false, dump: false, fk: false, index: false, ddlNative: false }, // 高级 DDL 暂仅 MySQL
+    caps: { alter: false, dump: false, fk: false, index: false, ddlNative: false, cancel: true, explain: 'EXPLAIN' }, // 高级 DDL 暂仅 MySQL
     defaultPort: 5432,
     async connect(cfg) {
       const client = new pg.Client({
@@ -147,6 +154,13 @@ function pgDriver() {
     alive(c) { return !c._ending && c._queryable !== false; },
     async ping(c) { await c.query('SELECT 1'); },
     async version(c) { const r = await c.query('SELECT version() v'); return r.rows[0].v; },
+    // 停止查询：另开一条连接调用 pg_cancel_backend（只取消当前语句，会话保留）
+    async cancel(c, cfg) {
+      const pid = Number(c.processID);
+      if (!pid) throw new Error('无法获取后端进程 ID');
+      const k = await this.connect(cfg);
+      try { await k.query('SELECT pg_cancel_backend($1)', [pid]); } finally { try { await k.end(); } catch (_) {} }
+    },
     async useDatabase(c, db) { await c.query('SET search_path TO ' + q(db)); }, // pg：库内 schema
     async databases(c) {
       const r = await c.query(`SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT LIKE 'pg\\_%' AND schema_name <> 'information_schema' ORDER BY schema_name`);
@@ -295,7 +309,7 @@ function sqliteDriver() {
   const toRows = (rs) => rs.values.map((v) => Object.fromEntries(rs.columns.map((c, i) => [c, v[i]])));
   return {
     type: 'sqlite', q,
-    caps: { alter: false, dump: false, fk: false, index: false, ddlNative: true },
+    caps: { alter: false, dump: false, fk: false, index: false, ddlNative: true, cancel: false, explain: 'EXPLAIN QUERY PLAN' }, // sql.js 同步执行，无法中途停止
     defaultPort: 0,
     needsFile: true,
     async connect(cfg) {

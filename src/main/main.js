@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { createDriver } = require('./drivers');
 let xlsx = null; try { xlsx = require('xlsx'); } catch (_) {}
+const { dangerReasons } = require('./sqlguard');
 
 const isDev = process.argv.includes('--dev');
 
@@ -291,9 +292,22 @@ ipcMain.handle('db:indexes', async (_e, { connId, database, table }) => {
 });
 
 // ====================== 查询 ======================
-ipcMain.handle('db:query', async (_e, { connId, database, sql }) => {
+ipcMain.handle('db:query', async (_e, { connId, database, sql, confirmDanger }) => {
   const start = Date.now();
   try {
+    // 编辑器手动执行：无 WHERE 的 UPDATE/DELETE、DROP、TRUNCATE 等先弹原生确认框
+    if (confirmDanger) {
+      const reasons = dangerReasons(sql);
+      if (reasons.length) {
+        const text = String(sql).trim();
+        const { response } = await dialog.showMessageBox(mainWindow, {
+          type: 'warning', buttons: ['取消', '仍然执行'], defaultId: 0, cancelId: 0,
+          title: '危险操作确认', message: reasons.join('\n'),
+          detail: (text.length > 600 ? text.slice(0, 600) + '…' : text) + '\n\n此操作可能无法撤销，确定要执行吗？',
+        });
+        if (response !== 1) return { ok: false, canceled: true, elapsed: Date.now() - start };
+      }
+    }
     const r = await withConn(connId, async (w) => {
       if (database) { try { await w.driver.useDatabase(w.raw, database); } catch (e) { if (isConnError(e)) throw e; } }
       return w.driver.query(w.raw, sql);
@@ -304,6 +318,17 @@ ipcMain.handle('db:query', async (_e, { connId, database, sql }) => {
   } catch (e) {
     return { ok: false, error: e.message, elapsed: Date.now() - start };
   }
+});
+
+// 停止正在执行的查询：另开一条连接发送取消请求（MySQL KILL QUERY / PostgreSQL pg_cancel_backend）
+ipcMain.handle('db:cancel', async (_e, connId) => {
+  try {
+    const w = pools.get(connId);
+    if (!w) throw new Error('未连接');
+    if (!w.driver.caps.cancel || !w.driver.cancel) throw new Error('该数据库类型不支持中途停止查询');
+    await w.driver.cancel(w.raw, withStoredPassword(connId));
+    return { ok: true };
+  } catch (e) { return { ok: false, error: e.message }; }
 });
 
 ipcMain.handle('db:browse', async (_e, { connId, database, table, limit = 200, offset = 0, orderBy, orderDir, where }) => {
@@ -667,15 +692,30 @@ ipcMain.handle('export:save', async (_e, { defaultName, content, format }) => {
       ? [{ name: 'JSON', extensions: ['json'] }]
       : format === 'sql'
         ? [{ name: 'SQL', extensions: ['sql'] }]
-        : [{ name: 'CSV', extensions: ['csv'] }];
+        : format === 'xlsx'
+          ? [{ name: 'Excel', extensions: ['xlsx'] }]
+          : [{ name: 'CSV', extensions: ['csv'] }];
     const { filePath, canceled } = await dialog.showSaveDialog(mainWindow, { defaultPath: defaultName, filters });
     if (canceled || !filePath) return { ok: false, canceled: true };
+    if (format === 'xlsx') { writeXlsx(filePath, content); return { ok: true, filePath }; }
     // CSV 加 UTF-8 BOM，避免 Excel 中文乱码
     const data = format === 'csv' ? '﻿' + content : content;
     fs.writeFileSync(filePath, data, 'utf-8');
     return { ok: true, filePath };
   } catch (e) { return { ok: false, error: e.message }; }
 });
+
+// 写 Excel：content = { columns, rows }，rows 为按列顺序的二维数组
+function writeXlsx(filePath, content) {
+  if (!xlsx) throw new Error('未安装 Excel 库 (xlsx)');
+  const { columns = [], rows = [] } = content || {};
+  // Excel 单元格上限 32767 字符，超出截断，避免整个文件写入失败
+  const cell = (v) => (v === null || v === undefined) ? null : (typeof v === 'string' && v.length > 32767 ? v.slice(0, 32767) : v);
+  const ws = xlsx.utils.aoa_to_sheet([columns, ...rows.map((r) => r.map(cell))]);
+  const wb = xlsx.utils.book_new();
+  xlsx.utils.book_append_sheet(wb, ws, 'Sheet1');
+  xlsx.writeFile(wb, filePath);
+}
 
 ipcMain.handle('clipboard:write', (_e, text) => { clipboard.writeText(String(text ?? '')); return true; });
 
@@ -737,3 +777,4 @@ ipcMain.handle('mcp:set', async (_e, patch) => {
   catch (e) { return { ok: false, error: e.message }; }
 });
 ipcMain.handle('mcp:log', () => mcp.getLog());
+module.exports = { writeXlsx }; // 供冒烟测试直接调用

@@ -34,7 +34,7 @@ Standard Electron three-process split under `src/`:
 `main.js` is mostly DB-agnostic: handlers call `w.driver.<method>(w.raw, ...)` and never assume a dialect. Each driver (`mysqlDriver`, `pgDriver`, `sqliteDriver`) implements the same interface — `connect/end/version/databases/tables/columns/indexesRaw/query/browse/ddl/updateCell/insert/del/schemaSnapshot/importSql/begin/commit/rollback/run/exec` — plus:
 
 - **`q`** — the identifier-quoting function for that dialect (backticks for MySQL, double-quotes for pg/SQLite). Use `w.driver.q(...)`, not a hardcoded quote, in generic code.
-- **`caps`** — `{ alter, dump, fk, index, ddlNative }` capability flags. Advanced visual DDL (ALTER column, index/FK editing, SQL dump) is **MySQL/MariaDB only**; those handlers check `w.driver.caps.<x>` and throw a "用 SQL" message otherwise. The renderer hides the corresponding UI via `connCaps()`. When adding a dialect-specific feature, gate it on a cap, don't branch on `type`.
+- **`caps`** — `{ alter, dump, fk, index, ddlNative, cancel, explain }` capability flags (`explain` is the dialect's EXPLAIN prefix string; `cancel` means the driver implements `cancel(raw, cfg)`, which opens a side connection to `KILL QUERY` / `pg_cancel_backend`). Advanced visual DDL (ALTER column, index/FK editing, SQL dump) is **MySQL/MariaDB only**; those handlers check `w.driver.caps.<x>` and throw a "用 SQL" message otherwise. The renderer hides the corresponding UI via `connCaps()`. When adding a dialect-specific feature, gate it on a cap, don't branch on `type`.
 - **`importSql({...})`** — each driver builds its own conflict clause (`INSERT IGNORE`/`ON DUPLICATE KEY`, `ON CONFLICT`, `INSERT OR IGNORE/REPLACE`).
 
 The exception: MySQL-specific DDL and dump code in `main.js` (column/index/FK ops, `db:dump`) uses the module-level `ident()` (backtick quoting) directly rather than the driver's `q`, because those paths are guarded by caps and only ever run for MySQL/MariaDB.
@@ -54,7 +54,7 @@ The exception: MySQL-specific DDL and dump code in `main.js` (column/index/FK op
 ### IPC conventions
 
 - Handlers are `ipcMain.handle` and return either `{ ok: true, ... }` or `{ ok: false, error: e.message }` (or `{ ok: false, canceled: true }` when a native confirm is declined). Renderer code branches on `r.ok`. Follow this shape for new handlers.
-- Destructive actions (drop/truncate table, drop column/index/FK, delete rows) show a **native `dialog.showMessageBox` confirm in the main process** and return `{ canceled: true }` if declined — confirmation lives in main, not the renderer.
+- Destructive actions (drop/truncate table, drop column/index/FK, delete rows) show a **native `dialog.showMessageBox` confirm in the main process**. Editor SQL goes through `db:query` with `confirmDanger: true`, which runs `dangerReasons()` from `main/sqlguard.js` (UPDATE/DELETE without WHERE, DROP, TRUNCATE, DROP COLUMN) and confirms the same way. Internal queries (paging, counts, export) don't pass the flag. All of these return `{ canceled: true }` if declined — confirmation lives in main, not the renderer.
 
 ### Password security
 
