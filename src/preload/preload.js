@@ -26,7 +26,9 @@ contextBridge.exposeInMainWorld('api', {
 
   // 数据
   browse: (opts) => ipcRenderer.invoke('db:browse', opts),
-  query: (connId, database, sql) => ipcRenderer.invoke('db:query', { connId, database, sql }),
+  // opts.confirmDanger：危险语句（无 WHERE 的 UPDATE/DELETE、DROP…）执行前由主进程弹确认框
+  query: (connId, database, sql, opts = {}) => ipcRenderer.invoke('db:query', { connId, database, sql, confirmDanger: !!opts.confirmDanger }),
+  cancelQuery: (connId) => ipcRenderer.invoke('db:cancel', connId),
   dangerOp: (opts) => ipcRenderer.invoke('db:dangerOp', opts),
 
   // 数据编辑

@@ -365,6 +365,56 @@ app.whenReady().then(async () => {
         const host = document.querySelector('#data-pager');
         return { info: host.querySelector('.pg-info').textContent, hasLast: !!host.querySelector('[data-dp="last"]'), size: host.querySelector('#data-page-size').value };
       } catch(e){ return 'ERR:'+e.message; } })(),
+      // 执行计划：按方言加 EXPLAIN 前缀，已带 EXPLAIN 的不重复加；停止 / 执行计划按钮存在且停止默认隐藏
+      explain: (() => { try {
+        return {
+          sqlite: explainSql('SELECT * FROM t;', 'EXPLAIN QUERY PLAN') === 'EXPLAIN QUERY PLAN SELECT * FROM t',
+          keep: explainSql('explain select 1', 'EXPLAIN') === 'explain select 1',
+          btn: !!document.querySelector('#btn-explain'),
+          stopHidden: document.querySelector('#btn-stop').classList.contains('hidden'),
+        };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 结果「更多」：复制为 INSERT / Markdown、猜表名、字面量转义、菜单渲染
+      resultMore: (() => { try {
+        const v = new ResultView(document.querySelector('#query-result'), { name:'t' });
+        v.setData(['id','nm'], [{ id:1, nm:"O'Brien" }, { id:2, nm:null }]);
+        const ins = v.toInsertSQL(v.columns, v.rows, 'users', null);
+        const md = v.toMarkdown(['a'], [{ a:'x|y\\nz' }]);
+        document.querySelector('#query-result [data-act="more"]').click();
+        const menu = document.querySelector('#ctx-menu');
+        const items = menu.classList.contains('hidden') ? 0 : menu.querySelectorAll('.ci').length;
+        menu.classList.add('hidden');
+        return {
+          insert: ins.startsWith('INSERT INTO \`users\` (\`id\`, \`nm\`) VALUES') && ins.includes("(1, 'O''Brien')") && ins.includes('(2, NULL)'),
+          markdown: md.split('\\n').length === 3 && md.includes('x\\\\|y<br>z'),
+          guess: [guessTableFromSql('SELECT * FROM \`shop\`.\`orders\` WHERE id>1'), guessTableFromSql('select * from a join b on 1')],
+          backslash: sqlLiteral('a\\\\b', null) === "'a\\\\\\\\b'",
+          menuItems: items,
+        };
+      } catch(e){ return 'ERR:'+e.message; } })(),
+      // 界面逻辑审核：美化不破坏字符串/注释、切换连接清空数据页、后台标签结果、恢复关闭的标签
+      uiAudit: await (async () => { try {
+        const f = formatSqlText("select a from t where nm = 'x from y' -- where old\\nand b=1");
+        const fmt = { str: f.includes("'x from y'"), cmt: f.includes('-- where old\\n'), kw: /\\nFROM t\\nWHERE/.test(f) };
+        // 切换连接：数据页 / 结构页的旧表必须清掉，避免编辑发到新连接
+        state.data = { ...state.data, db: 'shop', table: 'users', pk: ['id'] };
+        dataView.editable = true;
+        clearConnViews();
+        const cleared = state.data.table === null && !dataView.editable && document.querySelector('#structure-content').innerHTML === '';
+        // 后台标签：结果写进原标签，不画到当前标签上
+        const t0 = { id: 'bg1', name: 'bg', sql: 'x', result: null };
+        storeBgResult(t0, { ok: true, type: 'select', columns: ['a'], rows: [{ a: 1 }], rowCount: 1, elapsed: 3 });
+        const bg = t0.result && t0.result.mode === 'data' && t0.statusText.startsWith('1 行');
+        // 关闭带内容的标签后可恢复
+        saveActiveQTab(); newQTab('SELECT 42');
+        const id = state.activeQTab, before = state.queryTabs.length;
+        closeQTab(id);
+        const closedOk = state.queryTabs.length === before - 1;
+        reopenQTab();
+        const reopened = state.queryTabs.length === before && document.querySelector('#sql-editor').value === 'SELECT 42';
+        closeQTab(state.activeQTab);
+        return { fmt, cleared, bg, closedOk, reopened };
+      } catch(e){ return 'ERR:'+e.message; } })(),
     }; })()`);
   } catch (e) {
     errors.push('[executeJavaScript] ' + e.message);
@@ -405,6 +455,35 @@ app.whenReady().then(async () => {
       txn: midTxnAlive && txnPersisted, staleDetected: aliveBefore && staleDetected,
     };
   } catch (e) { errors.push('[sqliteDriver] ' + e.message); }
+
+  // 危险语句识别 + Excel 导出 + SQLite 执行计划
+  try {
+    const fs = require('fs'), os = require('os');
+    const { dangerReasons } = require('../src/main/sqlguard.js');
+    const { writeXlsx } = require('../src/main/main.js');
+    const XLSX = require('xlsx');
+    const { createDriver } = require('../src/main/drivers.js');
+    const n = (sql) => dangerReasons(sql).length;
+    const xf = path.join(os.tmpdir(), 'mysqlclient_smoke_' + Date.now() + '.xlsx');
+    writeXlsx(xf, { columns: ['id', 'nm'], rows: [[1, 'a'], [2, null]] });
+    const back = XLSX.utils.sheet_to_json(XLSX.readFile(xf).Sheets.Sheet1, { header: 1, defval: null });
+    try { fs.unlinkSync(xf); } catch (_) {}
+    const d = createDriver('sqlite'); const raw = await d.connect({ database: '' });
+    await d.query(raw, 'CREATE TABLE t (id INTEGER PRIMARY KEY, nm TEXT)');
+    const plan = await d.query(raw, 'EXPLAIN QUERY PLAN SELECT * FROM t WHERE id = 1');
+    await d.end(raw);
+    if (result) result.guard = {
+      deleteAll: n('DELETE FROM t') === 1, deleteWhere: n('DELETE FROM t WHERE id = 1') === 0,
+      updateAll: n('update t set a = 1;') === 1, updateWhere: n('UPDATE t SET a = 1 WHERE id = 2') === 0,
+      whereInString: n("UPDATE t SET a = 'where'") === 1, whereInComment: n('DELETE FROM t -- where id=1') === 1,
+      drop: n('DROP TABLE t') === 1, truncate: n('TRUNCATE t') === 1, dropCol: n('ALTER TABLE t DROP COLUMN c') === 1,
+      dropIndexOk: n('ALTER TABLE t DROP INDEX i') === 0, selectOk: n("SELECT * FROM t WHERE a = 'DROP TABLE x'") === 0,
+      multi: n('SELECT 1; DELETE FROM t') === 1,
+      xlsx: back.length === 3 && back[0][1] === 'nm' && back[2][1] === null,
+      sqlitePlan: plan.kind === 'select' && plan.rows.length > 0,
+      caps: createDriver('mysql').caps.cancel === true && createDriver('sqlite').caps.cancel === false,
+    };
+  } catch (e) { errors.push('[guard] ' + e.stack); }
 
   // MCP 服务端到端：临时 SQLite 库 + 真实 HTTP 服务 + stdio 桥接
   try { if (result) result.mcp = await mcpSmoke(); } catch (e) { errors.push('[mcp] ' + e.stack); }
