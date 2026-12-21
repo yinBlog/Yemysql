@@ -392,6 +392,29 @@ app.whenReady().then(async () => {
           menuItems: items,
         };
       } catch(e){ return 'ERR:'+e.message; } })(),
+      // 界面逻辑审核：美化不破坏字符串/注释、切换连接清空数据页、后台标签结果、恢复关闭的标签
+      uiAudit: await (async () => { try {
+        const f = formatSqlText("select a from t where nm = 'x from y' -- where old\\nand b=1");
+        const fmt = { str: f.includes("'x from y'"), cmt: f.includes('-- where old\\n'), kw: /\\nFROM t\\nWHERE/.test(f) };
+        // 切换连接：数据页 / 结构页的旧表必须清掉，避免编辑发到新连接
+        state.data = { ...state.data, db: 'shop', table: 'users', pk: ['id'] };
+        dataView.editable = true;
+        clearConnViews();
+        const cleared = state.data.table === null && !dataView.editable && document.querySelector('#structure-content').innerHTML === '';
+        // 后台标签：结果写进原标签，不画到当前标签上
+        const t0 = { id: 'bg1', name: 'bg', sql: 'x', result: null };
+        storeBgResult(t0, { ok: true, type: 'select', columns: ['a'], rows: [{ a: 1 }], rowCount: 1, elapsed: 3 });
+        const bg = t0.result && t0.result.mode === 'data' && t0.statusText.startsWith('1 行');
+        // 关闭带内容的标签后可恢复
+        saveActiveQTab(); newQTab('SELECT 42');
+        const id = state.activeQTab, before = state.queryTabs.length;
+        closeQTab(id);
+        const closedOk = state.queryTabs.length === before - 1;
+        reopenQTab();
+        const reopened = state.queryTabs.length === before && document.querySelector('#sql-editor').value === 'SELECT 42';
+        closeQTab(state.activeQTab);
+        return { fmt, cleared, bg, closedOk, reopened };
+      } catch(e){ return 'ERR:'+e.message; } })(),
     }; })()`);
   } catch (e) {
     errors.push('[executeJavaScript] ' + e.message);

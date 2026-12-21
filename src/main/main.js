@@ -733,7 +733,19 @@ ipcMain.handle('history:add', (_e, entry) => {
   return list;
 });
 
-ipcMain.handle('history:clear', () => { writeJson(HISTORY_FILE, []); return []; });
+ipcMain.handle('history:clear', async () => {
+  const n = readJson(HISTORY_FILE, []).length;
+  if (!n) return [];
+  if (mainWindow) {
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', buttons: ['取消', '清空'], defaultId: 0, cancelId: 0,
+      title: '清空历史', message: `确定要清空全部 ${n} 条 SQL 历史吗？`, detail: '清空后无法恢复。',
+    });
+    if (response !== 1) return { ok: false, canceled: true };
+  }
+  writeJson(HISTORY_FILE, []);
+  return [];
+});
 
 // ====================== MCP 服务（供 Claude 等 AI 助手使用） ======================
 const { createMcpService, bridgePath } = require('./mcp');

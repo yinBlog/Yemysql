@@ -537,7 +537,7 @@ function connCaps() {
 }
 async function toggleConnection(c) {
   const ts = treeState(c.id);
-  state.activeConn = c.id;
+  // 连接失败时不切换当前连接：否则后续查询 / 编辑会发往一个未连上的连接
   if (!ts.connected) { if (!(await ensureConnected(c))) { renderTree(); return; } }
   ts.expanded = !ts.expanded;
   activateConnection(c);
@@ -555,12 +555,25 @@ async function toggleDatabase(connId, dbName) {
   if (dbSt.expanded && !dbSt.tables) {
     renderTree();
     const res = await window.api.tables(connId, dbName);
-    dbSt.tables = res.ok ? res.data : [];
-    if (!res.ok) toast(res.error, 'err');
+    // 失败时保持「未加载」并收起，下次展开会重试，而不是永久显示「无表」
+    if (res.ok) dbSt.tables = res.data; else { dbSt.tables = null; dbSt.expanded = false; toast(res.error, 'err'); }
   }
   renderTree();
 }
+// 切换连接时清空数据页 / 表结构页：它们显示的是上一个连接的表，
+// 若不清空，编辑单元格、删行、改字段会带着旧的库名 / 表名发到新连接上（同名库表时会误改另一台服务器）
+function clearConnViews() {
+  state.data = { db: null, table: null, offset: 0, limit: dataPageSize(), total: 0, sortCol: null, sortDir: 'asc', where: '', pk: [], colMeta: [] };
+  state.struct = { db: null, table: null, cols: [] };
+  state.active = { conn: null, db: null, table: null };
+  dataView.editable = false; dataView.pk = [];
+  dataView.setMessage('选择数据库和表查看数据。');
+  $('#data-pager').innerHTML = ''; $('#data-edit-hint').textContent = ''; $('#data-where').value = '';
+  $('#data-table-select').innerHTML = ''; $('#struct-table-select').innerHTML = '';
+  $('#structure-content').innerHTML = '';
+}
 function activateConnection(c) {
+  if (state.activeConn !== c.id) clearConnViews();
   state.activeConn = c.id;
   $('#empty-state').classList.add('hidden');
   $('#workspace').classList.remove('hidden');
@@ -686,6 +699,11 @@ async function dangerOp(connId, db, table, op) {
   if (res.canceled) return;
   if (!res.ok) { toast('操作失败：' + res.error, 'err'); return; }
   toast((op === 'truncate' ? '已清空 ' : '已删除 ') + table, 'ok');
+  // 当前正打开的表：清空后刷新数据，删除后清掉数据页 / 结构页
+  if (state.activeConn === connId && state.data.db === db && state.data.table === table) {
+    if (op === 'truncate') loadData(false);
+    else { clearConnViews(); fillDbSelects(connId); }
+  }
   const ts = treeState(connId), dbSt = ts.dbs.get(db);
   if (dbSt) { const r = await window.api.tables(connId, db); dbSt.tables = r.ok ? r.data : []; renderTree(); }
 }
@@ -771,7 +789,7 @@ function renameQTab(id) {
 function renderQTabs() {
   const host = $('#qtabs');
   host.innerHTML = state.queryTabs.map((t) => `
-    <div class="qtab ${t.id === state.activeQTab ? 'active' : ''}" data-id="${t.id}" title="双击重命名 · 中键关闭">
+    <div class="qtab ${t.id === state.activeQTab ? 'active' : ''}${t.hasNew && t.id !== state.activeQTab ? ' has-new' : ''}" data-id="${t.id}" title="双击重命名 · 中键关闭">
       <span class="qt-name">${escapeHtml(t.name)}</span>
       ${state.queryTabs.length > 1 ? `<button class="qt-close" data-id="${t.id}" title="关闭 (Ctrl+W)">×</button>` : ''}
     </div>`).join('') + '<button class="qtab-add" id="qtab-add" title="新建查询 (Ctrl+T)">＋</button>';
@@ -783,7 +801,15 @@ function renderQTabs() {
   host.querySelectorAll('.qt-close').forEach((b) => b.onclick = (e) => { e.stopPropagation(); closeQTab(b.dataset.id); });
   $('#qtab-add').onclick = () => { saveActiveQTab(); newQTab(); };
 }
-function switchQTab(id) { if (id === state.activeQTab) return; saveActiveQTab(); state.activeQTab = id; renderQTabs(); loadQTab(activeTab()); persistQTabs(); }
+function reopenQTab() {
+  const t = closedQTabs.pop();
+  if (!t) { toast('没有可恢复的标签'); return; }
+  switchTab('query'); saveActiveQTab();
+  if (state.queryTabs.some((x) => x.id === t.id)) t.id = 'qt' + (++qtabSeq);
+  state.queryTabs.push(t); state.activeQTab = t.id;
+  renderQTabs(); loadQTab(t); persistQTabs();
+}
+function switchQTab(id) { if (id === state.activeQTab) return; saveActiveQTab(); state.activeQTab = id; const nt = activeTab(); if (nt) nt.hasNew = false; renderQTabs(); loadQTab(activeTab()); persistQTabs(); }
 function loadQTab(t) {
   if (!t) return;
   $('#sql-editor').value = t.sql || '';
@@ -804,10 +830,17 @@ function applyQResult(r) {
     queryView.setData(r.columns, r.rows);
   } else queryView.setMessage(r.html, r.cls || '');
 }
+const closedQTabs = []; // 最近关闭的标签（Ctrl+Shift+T 恢复）
 function closeQTab(id) {
   const idx = state.queryTabs.findIndex((t) => t.id === id);
   if (idx < 0) return;
   if (state.queryTabs.length <= 1) return; // 至少保留一个标签
+  if (id === state.activeQTab) saveActiveQTab();
+  const closed = state.queryTabs[idx];
+  if ((closed.sql || '').trim()) {
+    closedQTabs.push(closed); if (closedQTabs.length > 20) closedQTabs.shift();
+    toast('已关闭「' + closed.name + '」，按 Ctrl+Shift+T 可恢复');
+  }
   state.queryTabs.splice(idx, 1);
   if (state.activeQTab === id) { const next = state.queryTabs[Math.max(0, idx - 1)]; state.activeQTab = next.id; renderQTabs(); loadQTab(next); }
   else renderQTabs();
@@ -879,19 +912,20 @@ async function fetchAllRows(p) {
 }
 
 // 查询执行中：执行 / 执行计划按钮禁用；支持中途停止的连接（MySQL / PostgreSQL）显示「停止」按钮
-let queryRunning = false, stopRequested = false;
+let queryRunning = false, stopRequested = false, runningConn = null;
 function setRunning(on) {
   queryRunning = on;
+  runningConn = on ? state.activeConn : null;
   if (on) stopRequested = false;
   $('#btn-run').disabled = on; $('#btn-explain').disabled = on;
   const stop = $('#btn-stop');
   stop.classList.toggle('hidden', !(on && connCaps().cancel)); stop.disabled = false;
 }
 async function stopQuery() {
-  if (!queryRunning || !state.activeConn) return;
+  if (!queryRunning || !runningConn) return;
   stopRequested = true;
   const b = $('#btn-stop'); b.disabled = true; b.textContent = '停止中…';
-  const r = await window.api.cancelQuery(state.activeConn);
+  const r = await window.api.cancelQuery(runningConn); // 发给正在执行的那个连接（执行期间可能已切换了当前连接）
   b.textContent = '■ 停止';
   if (r.ok) setStatus('已发送停止请求');
   else { b.disabled = false; stopRequested = false; toast('停止失败：' + r.error, 'err'); }
@@ -924,6 +958,8 @@ async function runQuery() {
   // confirmDanger：无 WHERE 的 UPDATE/DELETE、DROP、TRUNCATE 等由主进程弹原生确认框
   const res = await window.api.query(state.activeConn, db, baseSql, { confirmDanger: true });
   setRunning(false);
+  // 执行期间切到了别的标签：结果只存进原标签，不能画到当前标签上
+  if (t && activeTab() !== t) { storeBgResult(t, res, tag); return; }
   if (res.canceled) {
     st.textContent = '已取消' + tag; st.className = 'status warn';
     queryView.setMessage('已取消执行，未对数据库做任何修改。');
@@ -948,6 +984,24 @@ async function runQuery() {
   if (t) { t.statusText = st.textContent; t.statusCls = st.className; }
 }
 
+// 后台标签（执行期间已切走）的结果：只写入标签状态，切回时显示
+function storeBgResult(t, res, tag = '') {
+  t.qpage = null;
+  if (res.canceled) { t.result = { mode: 'msg', html: '已取消执行，未对数据库做任何修改。' }; t.statusText = '已取消' + tag; t.statusCls = 'status warn'; markTabNew(t); return; }
+  if (!res.ok) { t.result = { mode: 'msg', html: '❌ ' + escapeHtml(res.error), cls: 'err' }; t.statusText = '错误 · ' + res.elapsed + 'ms' + tag; t.statusCls = 'status err'; markTabNew(t); return; }
+  if (res.type === 'select') {
+    t.result = res.rowCount ? { mode: 'data', columns: res.columns, rows: res.rows } : { mode: 'msg', html: '查询成功，但没有返回任何行。' };
+    t.statusText = `${res.rowCount} 行 · ${res.elapsed}ms` + tag;
+  } else {
+    t.result = { mode: 'msg', html: `✓ 执行成功。影响行数：${res.affectedRows}` + (res.insertId ? `，insertId：${res.insertId}` : '') + ` · 耗时 ${res.elapsed}ms`, cls: 'ok' };
+    t.statusText = `成功 · ${res.elapsed}ms` + tag;
+  }
+  t.statusCls = 'status ok';
+  markTabNew(t);
+}
+// 标签上显示「有新结果」小圆点，切到该标签时清除
+function markTabNew(t) { t.hasNew = true; renderQTabs(); }
+
 // 执行分页查询的某一页
 async function runQueryPage(offset) {
   const t = activeTab(); if (!t || !t.qpage) return;
@@ -962,6 +1016,11 @@ async function runQueryPage(offset) {
     if (cres.ok && cres.rows && cres.rows.length) p.total = Number(Object.values(cres.rows[0])[0]);
   }
   setRunning(false);
+  if (activeTab() !== t) { // 执行期间切到了别的标签：只把本页结果存进原标签
+    if (res.ok && res.type === 'select') { t.result = { mode: 'paged', columns: res.columns, rows: res.rows, qpage: { ...p } }; t.statusText = `第 ${p.offset + 1} 行起 · 共 ${p.total ?? '?'} · ${res.elapsed}ms` + tag; t.statusCls = 'status ok'; markTabNew(t); }
+    else storeBgResult(t, res, tag);
+    return;
+  }
 
   if (!res.ok && stopRequested) { // 用户主动停止：直接显示错误，不再回退重跑
     queryView.pager = null; queryView.fetchAll = null;
@@ -993,6 +1052,7 @@ async function runPagedFallback(p, tag) {
   setRunning(true);
   const res = await window.api.query(state.activeConn, p.db, p.baseSql + '\nLIMIT ' + p.pageSize);
   setRunning(false);
+  if (t && activeTab() !== t) { storeBgResult(t, res, tag); return; }
   const st = $('#query-status');
   queryView.pager = null;
   if (!res.ok) {
@@ -1029,6 +1089,7 @@ async function explainQuery() {
   setRunning(true);
   const res = await window.api.query(state.activeConn, $('#db-select').value || null, sql);
   setRunning(false);
+  if (t && activeTab() !== t) { storeBgResult(t, res); return; }
   if (!res.ok) {
     st.textContent = '执行计划失败'; st.className = 'status err';
     queryView.setMessage('❌ ' + escapeHtml(res.error), 'err');
@@ -1045,13 +1106,31 @@ async function explainQuery() {
   if (t) { t.statusText = st.textContent; t.statusCls = st.className; }
 }
 
-function formatSql() {
-  let sql = $('#sql-editor').value;
-  if (!sql.trim()) return;
+// 替换编辑器全文但保留撤销记录（直接赋值 value 会清空 Ctrl+Z 历史）
+function setEditorText(text) {
+  const el = $('#sql-editor');
+  el.focus(); el.setSelectionRange(0, el.value.length);
+  const ok = text ? document.execCommand('insertText', false, text) : document.execCommand('delete');
+  if (!ok || el.value !== text) el.value = text;
+  hideAc(); saveActiveQTab();
+}
+// SQL 美化：字符串、引号标识符、注释原样保留（不能在其中插换行，否则会改变数据或把注释后的内容变成代码）
+function formatSqlText(sql) {
+  const kept = [];
+  const keep = (m) => { kept.push(m); return '\u0000' + (kept.length - 1) + '\u0000'; };
+  let code = String(sql).replace(/'(?:[^'\\]|\\[\s\S]|'')*'|"(?:[^"\\]|\\[\s\S]|"")*"|`(?:[^`]|``)*`|--[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\//g, keep);
   const kw = ['SELECT', 'FROM', 'WHERE', 'INNER JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'JOIN', 'GROUP BY', 'ORDER BY', 'HAVING', 'LIMIT', 'UNION', 'INSERT INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE FROM'];
-  kw.forEach((k) => { sql = sql.replace(new RegExp('\\b' + k.replace(/ /g, '\\s+') + '\\b', 'gi'), '\n' + k); });
-  sql = sql.replace(/\n\s*\n/g, '\n').replace(/^\n/, '').replace(/\s+,/g, ',');
-  $('#sql-editor').value = sql.trim(); saveActiveQTab();
+  // 一次替换所有关键字：长的写在前面，避免 LEFT JOIN 里的 JOIN 再被拆开
+  const re = new RegExp('\\b(' + kw.map((k) => k.replace(/ /g, '\\s+')).join('|') + ')\\b', 'gi');
+  code = code.replace(re, (m) => '\n' + m.toUpperCase().replace(/\s+/g, ' '));
+  code = code.replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]*\n/g, '\n').replace(/^\n/, '').replace(/[ \t]+,/g, ',');
+  return code.replace(/\u0000(\d+)\u0000/g, (_, i) => kept[Number(i)]).trim();
+}
+function formatSql() {
+  const sql = $('#sql-editor').value;
+  if (!sql.trim()) return;
+  const out = formatSqlText(sql);
+  if (out !== sql) setEditorText(out);
 }
 
 // Ctrl+/ 切换选中行（或当前行）的 -- 行注释
@@ -1742,6 +1821,7 @@ function dataPageSize() {
 async function loadData(resetTable = true) {
   const db = $('#data-db-select').value, table = $('#data-table-select').value;
   if (!db || !table) { toast('请选择数据库和表', 'err'); return; }
+  if (state.data.db !== db || state.data.table !== table) resetTable = true; // 换了表：旧的排序列 / 主键不再适用
   if (resetTable) state.data = { db, table, offset: 0, limit: dataPageSize(), total: 0, sortCol: null, sortDir: 'asc', where: $('#data-where').value.trim(), pk: [], colMeta: [] };
   else { state.data.db = db; state.data.table = table; state.data.where = $('#data-where').value.trim(); }
   const btn = $('#btn-load-data'); btn.disabled = true;
@@ -1918,8 +1998,22 @@ async function saveConn() {
   const err = validateConnForm(cfg);
   if (err) { $('#modal-msg').textContent = err; $('#modal-msg').className = 'modal-msg err'; return; }
   const saved = await window.api.saveConnection(cfg);
-  if (cfg.id) { const ts = treeState(cfg.id); ts.connected = false; ts.dbsLoaded = false; ts.dbs = new Map(); }
-  closeModal(); await refreshConnections(); toast('已保存连接：' + saved.name, 'ok');
+  if (!saved || saved.ok === false) { $('#modal-msg').textContent = '保存失败：' + ((saved && saved.error) || '未知错误'); $('#modal-msg').className = 'modal-msg err'; return; }
+  closeModal();
+  // 编辑已连接的连接：断开旧连接（旧配置），收起树节点；若是当前连接则用新配置立即重连
+  let reconnect = false;
+  if (cfg.id && state.tree.has(cfg.id)) {
+    const ts = treeState(cfg.id);
+    if (ts.connected) { await window.api.disconnect(cfg.id); reconnect = state.activeConn === cfg.id; }
+    ts.connected = false; ts.expanded = false; ts.dbsLoaded = false; ts.dbs = new Map();
+  }
+  await refreshConnections();
+  toast('已保存连接：' + saved.name, 'ok');
+  if (reconnect) {
+    const c = state.connections.find((x) => x.id === cfg.id);
+    invalidateAcCache(); state.activeConn = null; // 强制按新配置重建工作区
+    if (c && await ensureConnected(c)) { await activateConnection(c); renderTree(); } else resetWorkspace();
+  }
 }
 
 // ====================== Tab 切换 ======================
@@ -2319,7 +2413,7 @@ function bindEvents() {
   $('#btn-explain').onclick = explainQuery;
   $('#btn-format').onclick = formatSql;
   $('#btn-comment').onclick = () => { $('#sql-editor').focus(); toggleComment(); };
-  $('#btn-clear-sql').onclick = () => { $('#sql-editor').value = ''; saveActiveQTab(); };
+  $('#btn-clear-sql').onclick = () => setEditorText(''); // 可 Ctrl+Z 撤销
   const ql = $('#query-limit');
   const savedLimit = localStorage.getItem('queryLimit'); if (savedLimit !== null) ql.value = savedLimit;
   ql.onchange = () => localStorage.setItem('queryLimit', ql.value);
@@ -2417,7 +2511,11 @@ function bindEvents() {
   $('#chart-modal').addEventListener('click', (e) => { if (e.target.id === 'chart-modal') $('#chart-modal').classList.add('hidden'); });
 
   $('#history-filter').oninput = renderHistory;
-  $('#btn-history-clear').onclick = async () => { historyCache = await window.api.historyClear(); renderHistory(); toast('已清空历史'); };
+  $('#btn-history-clear').onclick = async () => {
+    const r = await window.api.historyClear(); // 主进程弹原生确认框
+    if (r && r.canceled) return;
+    historyCache = Array.isArray(r) ? r : []; renderHistory(); toast('已清空历史');
+  };
 
   $('#row-modal').addEventListener('click', (e) => { if (e.target.id === 'row-modal') $('#row-modal').classList.add('hidden'); });
   // 数据页：切换表即加载；切换库清空表选择
@@ -2470,6 +2568,7 @@ function handleGlobalKeys(e) {
   if (ctrl && !e.shiftKey && (e.key === 't' || e.key === 'T') && wsOpen) {
     e.preventDefault(); switchTab('query'); saveActiveQTab(); newQTab(); $('#sql-editor').focus(); return;
   }
+  if (ctrl && e.shiftKey && (e.key === 't' || e.key === 'T') && wsOpen) { e.preventDefault(); reopenQTab(); return; }
   if (ctrl && !e.shiftKey && (e.key === 'w' || e.key === 'W') && wsOpen && currentPanel() === 'query') {
     e.preventDefault(); if (state.activeQTab) closeQTab(state.activeQTab); return;
   }

@@ -139,6 +139,7 @@ body {
 }
 .qtab:hover { background: var(--surface); }
 .qtab.active { background: var(--surface); border-color: var(--accent); color: var(--text); }
+.qtab.has-new .qt-name::after { content: "●"; color: var(--accent); margin-left: 4px; font-size: 9px; vertical-align: middle; } /* 后台执行完成、尚未查看 */
 .qtab .qt-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qtab .qt-close { color: var(--text-mute); border: none; background: transparent; cursor: pointer; font-size: 14px; line-height: 1; padding: 0 2px; }
 .qtab .qt-close:hover { color: var(--red); }
