@@ -26,7 +26,7 @@ Standard Electron three-process split under `src/`:
 
 - **`main/main.js`** — main process. Owns all IPC handlers, active connections (`pools` Map: `connId → { type, raw, driver, lost? }`), config/history persistence, native dialogs, SQL dump, and import parsing.
 - **`main/drivers.js`** — the key abstraction. `createDriver(type)` returns a uniform driver object; see below.
-- **`main/sqlguard.js`** — `dangerReasons(sql)`, the lexical check behind the editor's dangerous-statement confirm. It only looks at each statement's leading keyword, so `WITH … DELETE` and `EXPLAIN ANALYZE DELETE` are not caught.
+- **`main/sqlguard.js`** — `dangerReasons(sql)`, the lexical check behind the dangerous-statement confirm (editor and SQL script import). It looks inside `WITH` (main statement and CTE bodies) and `EXPLAIN ANALYZE` / MariaDB `ANALYZE <stmt>`, and only counts a top-level `WHERE`. Also exports `switchesDatabase(sql)` (`USE` / `search_path`), used by the import confirm.
 - **`main/mcp.js`**, **`main/mcp-bridge.js`** — the built-in MCP server and its stdio bridge; see below.
 - **`preload/preload.js`** — contextIsolation bridge. Exposes `window.api.*`, each method a thin `ipcRenderer.invoke(channel, ...)`. Every new IPC channel must be wired here to be callable from the renderer.
 - **`renderer/`** — `index.html` + `styles.css` + `renderer.js` + `mcp.js` (MCP settings dialog). Vanilla JS, no framework, no build step. One global `state` object, a `ResultView` class for the reusable result grid, and many top-level functions.
@@ -58,7 +58,7 @@ The exception: MySQL-specific DDL and dump code in `main.js` (column/index/FK op
 ### IPC conventions
 
 - Handlers are `ipcMain.handle` and return either `{ ok: true, ... }` or `{ ok: false, error: e.message }` (or `{ ok: false, canceled: true }` when a native confirm is declined). Renderer code branches on `r.ok`. Follow this shape for new handlers. (A few older ones return raw values: `conn:list`, `conn:save`, `history:*`, `mcp:log`, `clipboard:write`.)
-- Destructive actions (drop/truncate table, drop column/index/FK, delete rows) show a **native `dialog.showMessageBox` confirm in the main process**. Editor SQL goes through `db:query` with `confirmDanger: true`, which runs `dangerReasons()` from `main/sqlguard.js` (UPDATE/DELETE without WHERE, DROP, TRUNCATE, DROP COLUMN) and confirms the same way. Internal queries (paging, counts, export) don't pass the flag. All of these return `{ canceled: true }` if declined — confirmation lives in main, not the renderer.
+- Destructive actions (drop/truncate table, drop column/index/FK, delete rows) show a **native `dialog.showMessageBox` confirm in the main process**. Editor SQL goes through `db:query` with `confirmDanger: true`, which runs `dangerReasons()` from `main/sqlguard.js` (UPDATE/DELETE without WHERE, DROP, TRUNCATE, DROP COLUMN) and confirms the same way. SQL script import (`db:import`) always confirms, then calls `useDatabase` before running the script. Internal queries (paging, counts, export) don't pass the flag. All of these return `{ canceled: true }` if declined — confirmation lives in main, not the renderer.
 
 ### Password security
 
