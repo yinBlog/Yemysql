@@ -3,7 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const { createDriver } = require('./drivers');
 let xlsx = null; try { xlsx = require('xlsx'); } catch (_) {}
-const { dangerReasons } = require('./sqlguard');
+const { dangerReasons, switchesDatabase } = require('./sqlguard');
 
 const isDev = process.argv.includes('--dev');
 
@@ -651,11 +651,35 @@ ipcMain.handle('db:importPreview', async (_e, { filePath, format }) => {
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
+// SQL 脚本导入前的原生确认框：写明目标连接 / 库，并列出脚本里的危险语句
+async function confirmSqlImport({ connId, database, filePath, sql }) {
+  const conn = loadConnections().find((c) => c.id === connId) || {};
+  const warns = dangerReasons(sql);
+  if (switchesDatabase(sql)) warns.push('脚本里含有切换库的语句（USE / search_path），后续语句会在脚本指定的库上执行');
+  const text = sql.trim();
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning', buttons: ['取消', '执行脚本'], defaultId: 0, cancelId: 0, noLink: true,
+    title: '导入 SQL 脚本', message: `确定要在库「${database}」上执行这个 SQL 脚本吗？`,
+    detail: `连接：${conn.name || conn.host || connId}\n文件：${filePath}\n`
+      + (warns.length ? '\n注意：\n' + warns.map((x) => '· ' + x).join('\n') + '\n' : '')
+      + '\n' + (text.length > 600 ? text.slice(0, 600) + '…' : text)
+      + '\n\n脚本会直接执行，可能无法撤销。',
+  });
+  return response === 1;
+}
+
 ipcMain.handle('db:import', async (e, { connId, database, table, format, filePath, mapping, mode }) => {
   try {
-    const w = await getConn(connId);
     const parsed = (importCache && importCache.filePath === filePath) ? importCache.parsed : parseImportFile(filePath, format);
-    if (parsed.format === 'sql') { await w.driver.exec(w.raw, parsed.sql); return { ok: true, executed: true }; }
+    if (parsed.format === 'sql') {
+      if (!database) return { ok: false, error: '未指定要导入的目标库' };
+      if (!(await confirmSqlImport({ connId, database, filePath, sql: parsed.sql }))) return { ok: false, canceled: true };
+      const w = await getConn(connId); // 确认框可能停留很久，之后再取连接（断线会自动重连）
+      await w.driver.useDatabase(w.raw, database); // 切库失败必须中止，不能在别的库上执行
+      await w.driver.exec(w.raw, parsed.sql);
+      return { ok: true, executed: true };
+    }
+    const w = await getConn(connId);
     const srcRows = parsed.rows;
     if (!srcRows.length) return { ok: false, error: '没有可导入的数据行' };
     const maps = (mapping || []).filter((m) => m.source);
