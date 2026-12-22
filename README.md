@@ -19,13 +19,13 @@
 ### 连接管理
 - 新建 / 编辑 / 删除多个连接，配置本地持久化（系统 userData 目录）。
 - 保存前可一键**测试连接**，并显示数据库类型与版本；表单按类型校验（SQLite 只需文件，服务器型需主机与用户名）。
-- 支持 **SSL** 连接。
+- 支持 **SSL** 连接（仅加密传输，不校验服务器证书，因此可直接连自签名证书的服务器）。
 - **分组与收藏**：连接可归入自定义分组（编辑时填写，带历史候选），侧边栏按分组折叠展示；标记 ⭐ 收藏的连接置顶于「★ 收藏」组（右键可快速切换）。分组折叠状态本地记忆。
 - **断线自动重连**：每 60 秒心跳保活，避免空闲超时（如 MySQL `wait_timeout`）断开；服务器重启、网络中断或电脑休眠唤醒后，下次操作自动重连。只读语句断线后会透明重试；修改语句不会自动重放，会提示你确认后重试，避免重复执行。
 - 断开或删除当前连接后自动回到欢迎页。切换到另一个连接时会清空数据页 / 表结构页里上一个连接的表，避免误把修改发到新连接上；连接失败时保持原来的当前连接。编辑一个已连接的连接后会按新配置自动重连。
-- **密码加密存储**：密码通过 Electron `safeStorage` 加密后落盘（Windows 走 DPAPI，绑定当前系统账户），明文不进入配置文件、也不下发给界面层；连接时由主进程解密。编辑连接时密码框留空表示「不修改」。
+- **密码加密存储**：密码通过 Electron `safeStorage` 加密后落盘（Windows 走 DPAPI，绑定当前系统账户），明文不进入配置文件、也不下发给界面层；连接时由主进程解密。编辑连接时密码框留空表示「不修改」。系统不支持加密时（`safeStorage` 不可用，例如部分没有密钥环的 Linux 环境）会退回明文保存。
 
-### 导出 SQL Dump
+### 导出 SQL Dump（仅 MySQL / MariaDB）
 - 右键**表** → 导出为 SQL；右键**数据库** → 导出整库为 SQL。
 - 可勾选：表结构 (CREATE TABLE) / 数据 (INSERT) / DROP TABLE IF EXISTS。
 - 生成标准 dump（`SET FOREIGN_KEY_CHECKS`、分批 INSERT、值安全转义），保存到原生文件对话框选择的位置。
@@ -39,8 +39,9 @@
 - 当前打开的表在树中高亮。
 - 点击连接自动建连；点击表直接浏览数据。
 - **右键菜单**：
-  - 连接：连接/断开、刷新、编辑、删除。
-  - 表：浏览数据、查看结构、复制建表语句、复制表名、SELECT 到查询、**生成 SELECT / INSERT / UPDATE 模板**、**清空(TRUNCATE)**、**删除(DROP)**。
+  - 连接：连接/断开、刷新、收藏/取消收藏、编辑、删除。
+  - 数据库：导出整库为 SQL（仅 MySQL / MariaDB）、刷新。
+  - 表：浏览数据、导出为 SQL（仅 MySQL / MariaDB）、导入数据、查看结构、复制建表语句、复制表名、SELECT 到查询、**生成 SELECT / INSERT / UPDATE 模板**、**清空(TRUNCATE)**、**删除(DROP)**。
   - 危险操作（清空/删除）会弹出**原生确认框**二次确认。
 
 ### 查询
@@ -55,29 +56,30 @@
 - **占位符跳转**：片段/模板插入后，`Tab` / `Shift+Tab` 在 `«占位符»` 之间跳转并选中，输入即替换，快速填空。
 - **行注释**：`Ctrl+/`（或「注释」按钮）一键为选中行/当前行添加或取消 `--` 注释。
 - **可视化查询构建器**（🧩 构建器）：不用手写 SQL —— 选数据库/表 → 勾选要的字段 → 「＋ 加条件」用「字段 / 运算符（= <> > LIKE IN IS NULL…）/ 值」拼 WHERE → 选排序与 LIMIT，底部**实时生成 SQL**（自动按方言引用标识符、数字不加引号），可一键复制 / 载入编辑器 / 直接执行。
-- **SQL 片段库**（📋 片段）：可折叠面板，按「查询 / 修改 / 结构」分组列出常用语句骨架（各种 JOIN、GROUP BY、UPSERT、CREATE TABLE…），点击**插入到光标处**并自动选中第一个 `«占位符»`，输入即替换。
+- **SQL 片段库**（📋 片段）：可折叠面板，按「查询 / 修改 / 结构」分组列出常用语句骨架（各种 JOIN、GROUP BY、UPSERT、CREATE TABLE…），点击**插入到光标处**并自动选中第一个 `«占位符»`，输入即替换。其中 UPSERT、CREATE TABLE、ADD INDEX 为 MySQL 写法，其他数据库需自行调整。
 - **右键表一键生成语句**：右键表菜单可生成把**所有字段都列好**的 `SELECT` / `INSERT`（自动跳过自增列）/ `UPDATE`（自动用主键做 `WHERE`）模板，占位符附带字段类型提示，免去手敲字段名。
-- **危险语句保护**：在编辑器里执行**没有 WHERE 的 `UPDATE` / `DELETE`**、`DROP TABLE/DATABASE`、`TRUNCATE`、`ALTER TABLE … DROP COLUMN` 前，会弹出原生确认框列出风险并显示 SQL，取消则不执行（多语句里任意一条命中都会提示；字符串和注释里的 `WHERE` 不算数）。
+- **危险语句保护**：在编辑器里执行**没有 WHERE 的 `UPDATE` / `DELETE`**、`DROP TABLE/VIEW/DATABASE/SCHEMA`、`TRUNCATE`、`ALTER TABLE … DROP COLUMN` 前，会弹出原生确认框列出风险并显示 SQL，取消则不执行（多语句里任意一条命中都会提示；只认最外层的 `WHERE`，字符串、注释和子查询里的不算数）。`WITH` 的主语句和公共表表达式里的 `DELETE` / `UPDATE`，以及会真正执行语句的 `EXPLAIN ANALYZE`（含 MariaDB 的 `ANALYZE <语句>`）同样会检查；普通 `EXPLAIN` 不提示。这是轻量的词法检查，不是完整的 SQL 解析。
 - **停止执行**：查询执行中工具栏会出现「■ 停止」按钮，点击即中断当前语句（MySQL/MariaDB 发送 `KILL QUERY`，PostgreSQL 调用 `pg_cancel_backend`），连接保留可继续使用。SQLite 为本地内存执行，不支持中途停止。
-- **执行计划**：「⚡ 执行计划」（`Ctrl+Shift+E`）对光标所在语句或选中片段做 `EXPLAIN`（SQLite 用 `EXPLAIN QUERY PLAN`），只分析不执行，结果显示在下方网格。
-- 自动区分结果集 / 影响行数，显示耗时。
+- **执行计划**：「⚡ 执行计划」（`Ctrl+Shift+E`）对光标所在语句或选中片段做 `EXPLAIN`（SQLite 用 `EXPLAIN QUERY PLAN`），只分析不执行，结果显示在下方网格；一次只能分析一条语句。如果语句本身已以 `EXPLAIN` 开头则原样执行，因此自己写的 `EXPLAIN ANALYZE` 会真正运行该语句，其中的危险语句会先弹确认框。
+- 自动区分结果集 / 影响行数，显示耗时。一次执行多条语句（选中多条）时只显示一个结果。
 - **SQL 美化**按钮（轻量格式化）：字符串、引号标识符和注释原样保留；美化与「清空」都可以 `Ctrl+Z` 撤销。
 - 执行期间可以切到别的标签继续写 SQL，结果会回到发起执行的那个标签，标签上出现小圆点提示有新结果。
-- 关闭有内容的标签后可用 `Ctrl+Shift+T` 恢复。
+- 关闭有内容的标签后可用 `Ctrl+Shift+T` 恢复（保留最近 20 个，重启后不保留）；至少会保留一个标签。
 
 ### 结果网格（查询结果 / 数据浏览 / 表结构通用）
 - **点击表头排序**（查询结果客户端排序，数据浏览服务端排序）。
-- **快速过滤**框，实时过滤当前结果。
+- **快速过滤**框，实时过滤当前结果（只过滤已加载的行；标注「（全部）」的复制 / 导出不受过滤影响）。
 - **点击单元格**复制其值；**复制**按钮复制整张表（TSV）。
 - **导出 CSV / JSON**（原生保存对话框，CSV 带 UTF-8 BOM 防 Excel 乱码）。
-- **⋯ 更多**：**导出 Excel (.xlsx)**、**复制为 INSERT 语句**（按当前连接方言引用标识符与转义，每 100 行合并为一条；表名取自数据页当前表或单表查询的 `FROM`，识别不出时用 `«表名»` 占位）、**复制为 Markdown 表格**。与复制/导出一样，分页时为全部数据。
-- **📊 图表**：一键把当前结果绘成**柱状图 / 折线图 / 饼图**（自选 X / Y 列，纯 SVG 渲染、跟随主题、悬浮显示数值）。
-- **双击行**查看行详情（字段竖排，长文本友好）。
+- **⋯ 更多**：**导出 Excel (.xlsx)**、**复制为 INSERT 语句**（按当前连接方言引用标识符与转义，每 100 行合并为一条；表名取自数据页当前表或单表查询的 `FROM`，识别不出时用 `«表名»` 占位）、**复制为 Markdown 表格**。与复制/导出一样，分页时为全部数据。Excel 单元格超过 32767 字符的内容会被截断。
+- **📊 图表**：一键把当前结果绘成**柱状图 / 折线图 / 饼图**（自选 X / Y 列，纯 SVG 渲染、跟随主题、悬浮显示数值）。只绘制当前页的数据，柱状图 / 饼图最多前 50 行，折线图最多前 200 行。
+- **双击行**查看行详情（字段竖排，长文本友好）；数据页的表可编辑时双击是改值，行详情改从右键菜单打开。
 - 行号列、NULL 高亮、大结果集渲染上限保护（5000 行）。
 
 ### 表结构
 - 分段查看：**字段** / **索引** / **外键** / **建表语句**。
 - 在左侧点选某张表后，「表结构」标签会**自动同步显示该表**。
+- 以下字段 / 索引 / 外键的可视化编辑仅支持 MySQL / MariaDB；PostgreSQL、SQLite 可查看字段、索引和建表语句，修改请用 SQL。
 - **字段可编辑**（ALTER TABLE）：
   - **＋ 新增字段**：填名称/类型/可空/默认值/注释，并可指定插入位置（最前 / 某字段之后 / 末尾）。
   - **编辑字段**：修改定义（含重命名，底层用 `CHANGE`）。
@@ -95,15 +97,16 @@
 
 ### 数据导入（与导出对称）
 - 入口：数据页工具栏「⭳ 导入」或右键表「导入数据」。
-- 支持 **CSV / Excel(.xlsx) / JSON / SQL 脚本** 四种文件。
+- 支持 **CSV / Excel(.xlsx / .xls，读取第一个工作表) / JSON / SQL 脚本** 四种文件；空单元格按 NULL 导入。
 - **可视化字段映射**：自动按列名匹配「目标字段 ← 来源列」，可逐项调整或设为「不导入」。
-- **冲突处理**：追加（直接插入）/ 跳过重复 / 覆盖重复 —— 按方言生成（MySQL `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`，PostgreSQL `ON CONFLICT`，SQLite `INSERT OR IGNORE/REPLACE`）。
+- **冲突处理**：追加（直接插入）/ 跳过重复 / 覆盖重复 —— 按方言生成（MySQL `INSERT IGNORE` / `ON DUPLICATE KEY UPDATE`，PostgreSQL `ON CONFLICT`，SQLite `INSERT OR IGNORE/REPLACE`）。PostgreSQL 的「覆盖重复」按主键判断，表没有主键或未映射主键以外的字段时等同于「跳过重复」。
 - **进度条 + 事务控制**：整批包在一个事务里，实时进度回传；任一行出错则**整体回滚**，不会写入半截数据。
-- SQL 脚本文件则直接执行（忽略映射/冲突设置）。
+- SQL 脚本文件会先弹**原生确认框**，列出目标连接、库、文件和脚本里的危险语句；确认后切换到弹窗对应的库再执行（忽略映射/冲突设置），切库失败则中止。脚本不走上面的事务，出错时已执行的部分不保证回滚。脚本里自带 `USE` / `search_path` 时确认框会提醒，后续语句按脚本指定的库执行。
 
 ### 数据库结构对比
 - 侧边栏 **⇄** 按钮打开「结构对比」：选**源**库与**目标**库（可跨连接）。
 - 对比后给出差异摘要（源独有表 / 目标独有表 / 差异表及字段变化），并自动生成把**目标向源对齐**的**同步 SQL**（`CREATE` / `ALTER ADD|MODIFY|DROP COLUMN`，多余表以注释形式给出 `DROP`）。
+- 只对比表和字段（类型、可空、默认值、自增等附加属性），不对比索引与外键；生成的同步 SQL 为 MySQL / MariaDB 语法，PostgreSQL / SQLite 或跨类型对比时仅供参考。
 - 同步 SQL 仅供审阅，可一键复制或载入到查询编辑器后再执行（不自动执行）。
 
 ### 数据浏览与编辑
@@ -126,10 +129,10 @@
 - 提供 5 个工具：`list_connections`、`list_databases`、`list_tables`、`describe_table`、`run_query`。
 - **按连接授权**，默认全部不开放：
   - 只读：仅允许单条 `SELECT / SHOW / DESCRIBE / EXPLAIN / WITH` 等查询，并在只读事务中执行（MySQL `START TRANSACTION READ ONLY`、PostgreSQL `BEGIN READ ONLY`；SQLite 读的是临时副本，不回写文件）。
-  - 可写（每次确认）：修改语句执行前在客户端弹原生确认框，显示完整 SQL，由你决定执行或拒绝。
+  - 可写（每次确认）：修改语句执行前在客户端弹原生确认框，显示 SQL（超过 1500 字符截断），由你决定执行或拒绝。
   - 可写（不确认）：直接执行，慎用。
 - 查询结果默认最多返回 200 行（`max_rows` 可调，上限 1000），超长单元格会截断。
-- 服务只监听 `127.0.0.1`，需 Bearer 令牌；连接密码只在主进程解密，不会发给 AI。弹窗内可查看最近调用记录、重新生成令牌、修改端口（默认 17666）。
+- 服务只监听 `127.0.0.1`，需 Bearer 令牌；连接密码只在主进程解密，不会发给 AI。弹窗内可查看最近 100 条调用记录（重启后清空）、重新生成令牌、修改端口（默认 17666）。
 - 接入方式（弹窗里可一键复制，已填好地址与令牌）：
   - **Claude Code**：`claude mcp add --scope user --transport http yemysql http://127.0.0.1:17666/mcp --header "Authorization: Bearer <令牌>"`
   - **Claude Desktop**：通过 stdio 桥接 `src/main/mcp-bridge.js`（用客户端自身以 `ELECTRON_RUN_AS_NODE=1` 运行，无需另装 Node），把生成的 JSON 合并进 `claude_desktop_config.json`。
@@ -165,7 +168,7 @@
 npm install      # 首次安装依赖（会下载 Electron）
 npm start        # 启动应用
 npm run dev      # 启动并打开开发者工具
-npm run smoke    # 无头冒烟测试：加载真实界面，校验渲染与 IPC 无报错
+npm run smoke    # 无头冒烟测试：加载真实界面检查渲染与 IPC，输出 SMOKE_RESULT（errors 应为空；出错时退出码不变，需看输出）
 npm run pack     # 打包为免安装目录（release/win-unpacked/）
 npm run dist     # 打包为 Windows 安装包（release/MySQLClient-Setup-<版本>.exe）
 ```
@@ -189,6 +192,7 @@ npm run dist     # 打包为 Windows 安装包（release/MySQLClient-Setup-<版�
 src/
   main/main.js        # 主进程：窗口、IPC、连接池与断线重连、导入导出、历史
   main/drivers.js     # 数据库驱动抽象层（MySQL/MariaDB、PostgreSQL、SQLite）
+  main/sqlguard.js    # 危险语句识别（无 WHERE 的 UPDATE/DELETE、DROP、TRUNCATE…）
   main/mcp.js         # MCP 服务（Streamable HTTP、工具实现、只读判定）
   main/mcp-bridge.js  # MCP stdio 桥接（供 Claude Desktop 等使用）
   preload/preload.js  # 安全 IPC 桥接（contextIsolation）
@@ -198,10 +202,12 @@ src/
     renderer.js       # 前端逻辑（对象树、结果视图、历史、右键菜单等）
     mcp.js            # MCP 服务设置弹窗
 scripts/smoke.js      # 冒烟测试脚本
+scripts/gen-icon.js   # 图标生成脚本
+build/                # 安装包图标
 ```
 
 ## 安全说明
 
 - 启用 `contextIsolation`、关闭 `nodeIntegration`，渲染进程仅通过 preload 白名单 API 与主进程通信。
 - 库名 / 表名按方言转义（MySQL 反引号，PostgreSQL / SQLite 双引号），查询使用参数化占位，规避注入。
-- 连接密码经 `safeStorage` 加密后落盘（Windows DPAPI，绑定系统账户），明文不写入配置文件、也不传给渲染进程。旧版明文配置会在下次保存时自动迁移为密文。
+- 连接密码经 `safeStorage` 加密后落盘（Windows DPAPI，绑定系统账户），明文不写入配置文件、也不传给渲染进程。旧版明文配置会在下次保存时自动迁移为密文。系统不支持加密时会退回明文保存。
