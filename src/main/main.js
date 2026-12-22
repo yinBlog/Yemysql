@@ -4,6 +4,7 @@ const fs = require('fs');
 const { createDriver } = require('./drivers');
 let xlsx = null; try { xlsx = require('xlsx'); } catch (_) {}
 const { dangerReasons, switchesDatabase } = require('./sqlguard');
+const { createMcpService, classifySql, bridgePath } = require('./mcp');
 
 const isDev = process.argv.includes('--dev');
 
@@ -55,8 +56,8 @@ function isConnError(e) {
 }
 // 请求尚未发出就被拒绝（连接已关闭）：重试不会造成重复执行
 const notSent = (e) => /closed state|not queryable/i.test((e && e.message) || '');
-// 只读语句：断线后重试是安全的
-const isReadOnlySql = (sql) => /^\s*(select|show|desc|describe|explain|with|pragma)\b/i.test(String(sql || '')) && !/;\s*\S/.test(String(sql).trim().replace(/;\s*$/, ''));
+// 只读语句：断线后重试是安全的。与 MCP 只读模式共用判定：WITH … DELETE、EXPLAIN ANALYZE 等可能写数据的一律不重试
+const isReadOnlySql = (connId, sql) => classifySql(sql, (pools.get(connId) || {}).type).readOnly;
 // 取连接执行 fn；遇到断线错误时自动重连，并在安全时（只读 / 请求未发出）透明重试一次
 async function withConn(connId, fn, { readOnly = false } = {}) {
   const w = await getConn(connId);
@@ -311,7 +312,7 @@ ipcMain.handle('db:query', async (_e, { connId, database, sql, confirmDanger }) 
     const r = await withConn(connId, async (w) => {
       if (database) { try { await w.driver.useDatabase(w.raw, database); } catch (e) { if (isConnError(e)) throw e; } }
       return w.driver.query(w.raw, sql);
-    }, { readOnly: isReadOnlySql(sql) });
+    }, { readOnly: isReadOnlySql(connId, sql) });
     const elapsed = Date.now() - start;
     if (r.kind === 'select') return { ok: true, type: 'select', columns: r.columns, rows: r.rows, rowCount: r.rows.length, elapsed };
     return { ok: true, type: 'modify', affectedRows: r.affectedRows, insertId: r.insertId, elapsed };
@@ -772,7 +773,6 @@ ipcMain.handle('history:clear', async () => {
 });
 
 // ====================== MCP 服务（供 Claude 等 AI 助手使用） ======================
-const { createMcpService, bridgePath } = require('./mcp');
 const mcp = createMcpService({
   configFile: path.join(app.getPath('userData'), 'mcp.json'),
   loadConnections,

@@ -6,11 +6,15 @@ const path = require('path');
 const drivers = require('../src/main/drivers.js');
 const realCreateDriver = drivers.createDriver;
 const driverCalls = [];
-let failUseDatabase = false;
+let failUseDatabase = false, dropConn = false; // dropConn：模拟语句发出后连接断开
 drivers.createDriver = (type) => {
-  const d = realCreateDriver(type), { useDatabase, exec } = d;
+  const d = realCreateDriver(type), { useDatabase, exec, query } = d;
   d.useDatabase = async (raw, db) => { driverCalls.push('use:' + db); if (failUseDatabase) throw new Error('unknown database'); return useDatabase.call(d, raw, db); };
   d.exec = async (raw, sql) => { driverCalls.push('exec'); return exec.call(d, raw, sql); };
+  d.query = async (raw, sql) => {
+    if (dropConn) { driverCalls.push('query'); throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }); }
+    return query.call(d, raw, sql);
+  };
   return d;
 };
 require('../src/main/main.js'); // 注册真实的 IPC 处理器
@@ -546,7 +550,19 @@ async function sqlImportSmoke(win) {
     // 「执行计划」里自己写的 EXPLAIN ANALYZE 会真正执行：取消时不得发给数据库
     answer = 0; const before = boxes.length;
     const plan = await js(`state.activeConn = 'smoke_imp'; $('#sql-editor').value = 'EXPLAIN ANALYZE DELETE FROM imp'; await explainQuery(); const r = $('#query-status').textContent; $('#sql-editor').value = ''; state.activeConn = null; return r;`);
+    // 断线重试：只读语句重试一次；可能写数据的语句只能发送一次
+    const sends = async (sql) => {
+      driverCalls.length = 0; dropConn = true;
+      try { await js(`return window.api.query('smoke_imp', null, ${JSON.stringify(sql)});`); } finally { dropConn = false; }
+      return driverCalls.filter((c) => c === 'query').length;
+    };
+    const retryRead = await sends('SELECT 1') === 2 && await sends("WITH a AS (SELECT 'delete') SELECT * FROM a;") === 2;
+    let noRetryWrite = true;
+    for (const q of ['UPDATE t SET a = 1', 'WITH a AS (SELECT 1) DELETE FROM t WHERE id = 1', 'WITH d AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM d', 'EXPLAIN ANALYZE UPDATE t SET n = n + 1 WHERE id = 1', 'SELECT 1; DELETE FROM t']) {
+      if (await sends(q) !== 1) noRetryWrite = false;
+    }
     return {
+      retryRead, noRetryWrite,
       canceled: canceled.calls === 'confirm' && canceled.msg.includes('已取消') && !canceled.closed,
       useFailed: useFailed.calls === 'confirm,use:shop' && useFailed.msg.includes('导入失败'),
       done: done.calls === 'confirm,use:shop,exec' && done.closed,
