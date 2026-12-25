@@ -2,6 +2,21 @@
 process.env.MYSQL_SMOKE = '1';
 const { app, BrowserWindow } = require('electron');
 const path = require('path');
+// 记录 SQL 导入时驱动的调用顺序（必须在 main.js 载入前包装）
+const drivers = require('../src/main/drivers.js');
+const realCreateDriver = drivers.createDriver;
+const driverCalls = [];
+let failUseDatabase = false, dropConn = false; // dropConn：模拟语句发出后连接断开
+drivers.createDriver = (type) => {
+  const d = realCreateDriver(type), { useDatabase, exec, query } = d;
+  d.useDatabase = async (raw, db) => { driverCalls.push('use:' + db); if (failUseDatabase) throw new Error('unknown database'); return useDatabase.call(d, raw, db); };
+  d.exec = async (raw, sql) => { driverCalls.push('exec'); return exec.call(d, raw, sql); };
+  d.query = async (raw, sql) => {
+    if (dropConn) { driverCalls.push('query'); throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }); }
+    return query.call(d, raw, sql);
+  };
+  return d;
+};
 require('../src/main/main.js'); // 注册真实的 IPC 处理器
 
 const errors = [];
@@ -184,6 +199,7 @@ app.whenReady().then(async () => {
         return {
           ok: isPaginatable('SELECT * FROM t'), noLimit: !isPaginatable('SELECT * FROM t LIMIT 5'),
           notSelect: !isPaginatable('UPDATE t SET x=1'), multi: !isPaginatable('SELECT 1; SELECT 2'),
+          withSelect: isPaginatable('WITH a AS (SELECT 1) SELECT * FROM a'), withDelete: !isPaginatable('WITH a AS (SELECT 1) DELETE FROM t'), withCteDelete: !isPaginatable('WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d'),
           wrap: /SELECT \\* FROM \\(/.test(wrapPaged('SELECT * FROM t', 20, 40)) && /LIMIT 20 OFFSET 40/.test(wrapPaged('SELECT * FROM t', 20, 40)),
           count: /COUNT\\(\\*\\)/.test(wrapCount('SELECT * FROM t')),
         };
@@ -459,7 +475,7 @@ app.whenReady().then(async () => {
   // 危险语句识别 + Excel 导出 + SQLite 执行计划
   try {
     const fs = require('fs'), os = require('os');
-    const { dangerReasons } = require('../src/main/sqlguard.js');
+    const { dangerReasons, switchesDatabase } = require('../src/main/sqlguard.js');
     const { writeXlsx } = require('../src/main/main.js');
     const XLSX = require('xlsx');
     const { createDriver } = require('../src/main/drivers.js');
@@ -479,11 +495,26 @@ app.whenReady().then(async () => {
       drop: n('DROP TABLE t') === 1, truncate: n('TRUNCATE t') === 1, dropCol: n('ALTER TABLE t DROP COLUMN c') === 1,
       dropIndexOk: n('ALTER TABLE t DROP INDEX i') === 0, selectOk: n("SELECT * FROM t WHERE a = 'DROP TABLE x'") === 0,
       multi: n('SELECT 1; DELETE FROM t') === 1,
+      withDelete: n('WITH a AS (SELECT id FROM t WHERE x = 1) DELETE FROM t') === 1,
+      withDeleteWhere: n('WITH a AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM a)') === 0,
+      withUpdate: n('WITH RECURSIVE a (n) AS (SELECT 1), b AS (SELECT 2) UPDATE t SET x = 1') === 1,
+      withCteDelete: n('WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d WHERE id = 1') === 1,
+      withSelectOk: n("WITH a AS (SELECT 'delete from t') SELECT * FROM a FOR UPDATE") === 0,
+      withCteNamedUpdate: n('WITH update AS (SELECT 1) SELECT * FROM update') === 0,
+      explainAnalyze: n('EXPLAIN ANALYZE DELETE FROM t') === 1 && n('explain (analyze, buffers) update t set a = 1') === 1 && n('DESC ANALYZE DELETE FROM t') === 1,
+      explainAnalyzeWith: n('EXPLAIN ANALYZE WITH a AS (SELECT 1) DELETE FROM t') === 1,
+      mariadbAnalyze: n('ANALYZE FORMAT=JSON DELETE FROM t') === 1 && n('ANALYZE TABLE t') === 0,
+      explainOk: n('EXPLAIN DELETE FROM t') === 0 && n('EXPLAIN (ANALYZE false) DELETE FROM t') === 0 && n('EXPLAIN ANALYZE DELETE FROM t WHERE id = 1') === 0,
+      subqueryWhere: n('UPDATE t SET a = (SELECT b FROM c WHERE c.id = 1)') === 1,
+      useDb: switchesDatabase('SELECT 1; USE `x`;') && switchesDatabase('SET search_path TO x') && !switchesDatabase("SELECT 'use x'; -- use y"),
       xlsx: back.length === 3 && back[0][1] === 'nm' && back[2][1] === null,
       sqlitePlan: plan.kind === 'select' && plan.rows.length > 0,
       caps: createDriver('mysql').caps.cancel === true && createDriver('sqlite').caps.cancel === false,
     };
   } catch (e) { errors.push('[guard] ' + e.stack); }
+
+  // SQL 脚本导入：先确认、再切到所选库、最后执行；取消或切库失败都不能执行。执行计划按钮也要过确认
+  try { if (result) result.sqlImport = await sqlImportSmoke(win); } catch (e) { errors.push('[sqlImport] ' + e.stack); }
 
   // MCP 服务端到端：临时 SQLite 库 + 真实 HTTP 服务 + stdio 桥接
   try { if (result) result.mcp = await mcpSmoke(); } catch (e) { errors.push('[mcp] ' + e.stack); }
@@ -491,6 +522,59 @@ app.whenReady().then(async () => {
   console.log('SMOKE_RESULT=' + JSON.stringify({ result, errors }));
   app.quit();
 });
+
+async function sqlImportSmoke(win) {
+  const fs = require('fs'), os = require('os');
+  const { dialog } = require('electron');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'import-smoke-'));
+  const file = path.join(dir, 's.sql');
+  fs.writeFileSync(file, 'CREATE TABLE imp (id INTEGER); DROP TABLE IF EXISTS old;');
+  const realBox = dialog.showMessageBox;
+  let answer = 0; const boxes = [];
+  dialog.showMessageBox = async (...a) => { boxes.push(a[a.length - 1]); driverCalls.push('confirm'); return { response: answer }; };
+  const js = (code) => win.webContents.executeJavaScript(`(async () => { ${code} })()`);
+  // 走真实的导入弹窗逻辑，返回弹窗提示文字与是否已关闭
+  const run = async () => {
+    driverCalls.length = 0;
+    const ui = await js(`openImportModal('smoke_imp', 'shop', 'users'); state.import.file = ${JSON.stringify(file)}; await importPreview(); const meta = $('#import-meta').textContent; await runImport();
+      const r = { meta, msg: $('#import-msg').textContent, closed: $('#import-modal').classList.contains('hidden') }; $('#import-modal').classList.add('hidden'); return r;`);
+    return { ...ui, calls: driverCalls.join(',') };
+  };
+  try {
+    await js(`return window.api.connect({ id: 'smoke_imp', type: 'sqlite', database: ${JSON.stringify(path.join(dir, 't.db'))} });`);
+    const canceled = await run();
+    answer = 1; failUseDatabase = true;
+    const useFailed = await run();
+    failUseDatabase = false;
+    const done = await run();
+    // 「执行计划」里自己写的 EXPLAIN ANALYZE 会真正执行：取消时不得发给数据库
+    answer = 0; const before = boxes.length;
+    const plan = await js(`state.activeConn = 'smoke_imp'; $('#sql-editor').value = 'EXPLAIN ANALYZE DELETE FROM imp'; await explainQuery(); const r = $('#query-status').textContent; $('#sql-editor').value = ''; state.activeConn = null; return r;`);
+    // 断线重试：只读语句重试一次；可能写数据的语句只能发送一次
+    const sends = async (sql) => {
+      driverCalls.length = 0; dropConn = true;
+      try { await js(`return window.api.query('smoke_imp', null, ${JSON.stringify(sql)});`); } finally { dropConn = false; }
+      return driverCalls.filter((c) => c === 'query').length;
+    };
+    const retryRead = await sends('SELECT 1') === 2 && await sends("WITH a AS (SELECT 'delete') SELECT * FROM a;") === 2;
+    let noRetryWrite = true;
+    for (const q of ['UPDATE t SET a = 1', 'WITH a AS (SELECT 1) DELETE FROM t WHERE id = 1', 'WITH d AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM d', 'EXPLAIN ANALYZE UPDATE t SET n = n + 1 WHERE id = 1', 'SELECT 1; DELETE FROM t']) {
+      if (await sends(q) !== 1) noRetryWrite = false;
+    }
+    return {
+      retryRead, noRetryWrite,
+      canceled: canceled.calls === 'confirm' && canceled.msg.includes('已取消') && !canceled.closed,
+      useFailed: useFailed.calls === 'confirm,use:shop' && useFailed.msg.includes('导入失败'),
+      done: done.calls === 'confirm,use:shop,exec' && done.closed,
+      target: done.meta.includes('「shop」') && boxes[0].message.includes('「shop」') && boxes[0].detail.includes('DROP TABLE') && boxes[0].defaultId === 0,
+      planConfirm: boxes.length === before + 1 && plan === '已取消',
+    };
+  } finally {
+    dialog.showMessageBox = realBox;
+    await js(`return window.api.disconnect('smoke_imp');`);
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+}
 
 async function mcpSmoke() {
   const os = require('os');

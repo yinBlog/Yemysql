@@ -898,6 +898,8 @@ function isPaginatable(baseSql) {
   if (splitStatements(baseSql).length !== 1) return false;
   const body = baseSql.trim().replace(/;\s*$/, '');
   if (!/^(select|with)\b/i.test(body)) return false;
+  // WITH 里带写操作（WITH … DELETE、WITH d AS (DELETE …) SELECT）：不能走分页，否则会绕过危险语句确认
+  if (/^with\b/i.test(body) && /\b(insert|update|delete|merge|replace\s+into)\b(?!\s*\()/i.test(body)) return false;
   if (/\b(limit|for\s+update|for\s+share|into\s+(outfile|dumpfile)|procedure)\b/i.test(body)) return false;
   return true;
 }
@@ -1087,10 +1089,15 @@ async function explainQuery() {
   queryView.pager = null; queryView.fetchAll = null;
   const st = $('#query-status'); st.textContent = '分析中…'; st.className = 'status';
   setRunning(true);
-  const res = await window.api.query(state.activeConn, $('#db-select').value || null, sql);
+  // 自己写的 EXPLAIN ANALYZE 会真正执行语句，同样要过危险语句确认
+  const res = await window.api.query(state.activeConn, $('#db-select').value || null, sql, { confirmDanger: true });
   setRunning(false);
   if (t && activeTab() !== t) { storeBgResult(t, res); return; }
-  if (!res.ok) {
+  if (res.canceled) {
+    st.textContent = '已取消'; st.className = 'status warn';
+    queryView.setMessage('已取消执行，未对数据库做任何修改。');
+    if (t) t.result = { mode: 'msg', html: '已取消执行，未对数据库做任何修改。' };
+  } else if (!res.ok) {
     st.textContent = '执行计划失败'; st.className = 'status err';
     queryView.setMessage('❌ ' + escapeHtml(res.error), 'err');
     if (t) t.result = { mode: 'msg', html: '❌ ' + escapeHtml(res.error), cls: 'err' };
@@ -2152,7 +2159,7 @@ async function importPreview() {
   $('#import-msg').textContent = '';
   if (res.format === 'sql') {
     i.isSql = true;
-    $('#import-meta').textContent = `SQL 脚本（约 ${res.length} 字符）—— 将直接执行，忽略字段映射与冲突处理。`;
+    $('#import-meta').textContent = `SQL 脚本（约 ${res.length} 字符）—— 确认后将在库「${i.db}」中直接执行，忽略字段映射与冲突处理。`;
     $('#import-mapping').innerHTML = '';
     return;
   }
@@ -2190,6 +2197,7 @@ async function runImport() {
   $('#import-msg').textContent = '';
   const res = await window.api.importData({ connId: i.connId, database: i.db, table: i.table, format, filePath: i.file, mapping, mode });
   $('#btn-import-run').disabled = false;
+  if (res.canceled) { $('#import-progress').classList.add('hidden'); $('#import-msg').textContent = '已取消，未执行脚本'; return; }
   if (!res.ok) { $('#import-progress').classList.add('hidden'); $('#import-msg').textContent = '导入失败：' + res.error; $('#import-msg').className = 'modal-msg err'; return; }
   if (res.executed) toast('SQL 脚本已执行', 'ok');
   else { $('#import-fill').style.width = '100%'; $('#import-ptext').textContent = `完成 ${res.inserted} / ${res.total}`; toast(`成功导入 ${res.inserted} 行`, 'ok'); }

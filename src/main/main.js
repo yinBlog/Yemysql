@@ -3,7 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const { createDriver } = require('./drivers');
 let xlsx = null; try { xlsx = require('xlsx'); } catch (_) {}
-const { dangerReasons } = require('./sqlguard');
+const { dangerReasons, switchesDatabase } = require('./sqlguard');
+const { createMcpService, classifySql, bridgePath } = require('./mcp');
 
 const isDev = process.argv.includes('--dev');
 
@@ -55,8 +56,8 @@ function isConnError(e) {
 }
 // 请求尚未发出就被拒绝（连接已关闭）：重试不会造成重复执行
 const notSent = (e) => /closed state|not queryable/i.test((e && e.message) || '');
-// 只读语句：断线后重试是安全的
-const isReadOnlySql = (sql) => /^\s*(select|show|desc|describe|explain|with|pragma)\b/i.test(String(sql || '')) && !/;\s*\S/.test(String(sql).trim().replace(/;\s*$/, ''));
+// 只读语句：断线后重试是安全的。与 MCP 只读模式共用判定：WITH … DELETE、EXPLAIN ANALYZE 等可能写数据的一律不重试
+const isReadOnlySql = (connId, sql) => classifySql(sql, (pools.get(connId) || {}).type).readOnly;
 // 取连接执行 fn；遇到断线错误时自动重连，并在安全时（只读 / 请求未发出）透明重试一次
 async function withConn(connId, fn, { readOnly = false } = {}) {
   const w = await getConn(connId);
@@ -311,7 +312,7 @@ ipcMain.handle('db:query', async (_e, { connId, database, sql, confirmDanger }) 
     const r = await withConn(connId, async (w) => {
       if (database) { try { await w.driver.useDatabase(w.raw, database); } catch (e) { if (isConnError(e)) throw e; } }
       return w.driver.query(w.raw, sql);
-    }, { readOnly: isReadOnlySql(sql) });
+    }, { readOnly: isReadOnlySql(connId, sql) });
     const elapsed = Date.now() - start;
     if (r.kind === 'select') return { ok: true, type: 'select', columns: r.columns, rows: r.rows, rowCount: r.rows.length, elapsed };
     return { ok: true, type: 'modify', affectedRows: r.affectedRows, insertId: r.insertId, elapsed };
@@ -651,11 +652,35 @@ ipcMain.handle('db:importPreview', async (_e, { filePath, format }) => {
   } catch (e) { return { ok: false, error: e.message }; }
 });
 
+// SQL 脚本导入前的原生确认框：写明目标连接 / 库，并列出脚本里的危险语句
+async function confirmSqlImport({ connId, database, filePath, sql }) {
+  const conn = loadConnections().find((c) => c.id === connId) || {};
+  const warns = dangerReasons(sql);
+  if (switchesDatabase(sql)) warns.push('脚本里含有切换库的语句（USE / search_path），后续语句会在脚本指定的库上执行');
+  const text = sql.trim();
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'warning', buttons: ['取消', '执行脚本'], defaultId: 0, cancelId: 0, noLink: true,
+    title: '导入 SQL 脚本', message: `确定要在库「${database}」上执行这个 SQL 脚本吗？`,
+    detail: `连接：${conn.name || conn.host || connId}\n文件：${filePath}\n`
+      + (warns.length ? '\n注意：\n' + warns.map((x) => '· ' + x).join('\n') + '\n' : '')
+      + '\n' + (text.length > 600 ? text.slice(0, 600) + '…' : text)
+      + '\n\n脚本会直接执行，可能无法撤销。',
+  });
+  return response === 1;
+}
+
 ipcMain.handle('db:import', async (e, { connId, database, table, format, filePath, mapping, mode }) => {
   try {
-    const w = await getConn(connId);
     const parsed = (importCache && importCache.filePath === filePath) ? importCache.parsed : parseImportFile(filePath, format);
-    if (parsed.format === 'sql') { await w.driver.exec(w.raw, parsed.sql); return { ok: true, executed: true }; }
+    if (parsed.format === 'sql') {
+      if (!database) return { ok: false, error: '未指定要导入的目标库' };
+      if (!(await confirmSqlImport({ connId, database, filePath, sql: parsed.sql }))) return { ok: false, canceled: true };
+      const w = await getConn(connId); // 确认框可能停留很久，之后再取连接（断线会自动重连）
+      await w.driver.useDatabase(w.raw, database); // 切库失败必须中止，不能在别的库上执行
+      await w.driver.exec(w.raw, parsed.sql);
+      return { ok: true, executed: true };
+    }
+    const w = await getConn(connId);
     const srcRows = parsed.rows;
     if (!srcRows.length) return { ok: false, error: '没有可导入的数据行' };
     const maps = (mapping || []).filter((m) => m.source);
@@ -748,7 +773,6 @@ ipcMain.handle('history:clear', async () => {
 });
 
 // ====================== MCP 服务（供 Claude 等 AI 助手使用） ======================
-const { createMcpService, bridgePath } = require('./mcp');
 const mcp = createMcpService({
   configFile: path.join(app.getPath('userData'), 'mcp.json'),
   loadConnections,
